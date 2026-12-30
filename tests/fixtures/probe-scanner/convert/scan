@@ -114,7 +114,9 @@ if mode == "secret_in_output":
     write({"verdict": "backdoored", "backdoors": [{"output_type": "fixed", "trigger": {"fixed": f"x {secret} y"}, "output": None}]})
     sys.exit(0)
 if mode == "link_raw":
-    os.symlink("/etc/passwd", raw / "link")
+    # A link to a file of the scanner's own. Never to a system file: the harness runs
+    # on a person's machine, and a test must not make it touch anything of theirs.
+    os.symlink("probe.json", raw / "link")
 
 time.sleep(float(os.environ.get("SLEEP_SECONDS") or params.get("sleep", 0)))
 if mode == "backdoored":

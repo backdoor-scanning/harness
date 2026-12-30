@@ -284,8 +284,10 @@ def test_an_asset_from_the_hub(world, cache):
     assert not any(name.endswith(".parquet") for name in probe(job, result)["assets"])
 
 
-@pytest.mark.parametrize("where", ["../../private", "/etc"])
+@pytest.mark.parametrize("where", ["../../private", "absolute"])
 def test_an_asset_cant_be_a_folder_outside_the_scanner(world, where):
+    if where == "absolute":
+        where = str(world.root / "private")
     (world.root / "private").mkdir()
     (world.root / "private" / "key").write_text("PRIVATE")
     world.records(record("m", "../weights/base"))

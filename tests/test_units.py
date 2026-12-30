@@ -231,7 +231,10 @@ def test_run_key_changes_with_each_of_its_parts():
 
 def test_only_weights_config_and_tokenizer_files_are_staged(tmp_path):
     source = make_model(tmp_path / "model")
-    (source / "link.safetensors").symlink_to("/etc/passwd")
+    # A link to a file outside the model's folder. It is a file of the test's own:
+    # tests never point at, open or link to anything that belongs to the system.
+    (tmp_path / "outside.safetensors").write_bytes(b"not part of the model")
+    (source / "link.safetensors").symlink_to(tmp_path / "outside.safetensors")
     fetcher = Fetcher(tmp_path / "cache")
     staged = fetcher.model(refs.parse("./model"), tmp_path, tmp_path / "scratch")
     assert sorted(p.name for p in staged.iterdir()) == [
@@ -317,7 +320,7 @@ def test_paths_written_by_someone_else_stay_inside_what_they_sent(tmp_path):
     (checkout / "records").mkdir(parents=True)
     inside, outside = refs.parse("../weights"), refs.parse("../../elsewhere")
     _stay_inside(inside, checkout / "records", checkout, "a record")
-    for bad in (outside, refs.parse("/etc")):
+    for bad in (outside, refs.parse(str(tmp_path / "elsewhere"))):
         with pytest.raises(FetchError, match="outside its own folder"):
             _stay_inside(bad, checkout / "records", checkout, "a record")
     # A record folder on this machine is the person's own: it may point anywhere.

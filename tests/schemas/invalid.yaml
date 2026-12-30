@@ -220,7 +220,7 @@
   set: { "files/0/path": "../../../home/id_rsa" }
 - why: a file's path isn't absolute
   base: model-record/spec-example
-  set: { "files/0/path": "/etc/passwd" }
+  set: { "files/0/path": "/somewhere/else/model.safetensors" }
 - why: a number is finite
   base: scanner-output/spec-example
   set: { "score/value": .inf }
