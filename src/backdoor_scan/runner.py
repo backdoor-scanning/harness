@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -14,11 +15,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import SCHEMA_VERSION, docker, formats, match, refs
-from .errors import DockerError, FetchError, FormatError, HarnessError, JobRefused
+from .errors import DockerError, FetchError, HarnessError, JobRefused
 from .fetch import Fetcher, sha256_file
 from .job import Job, Model, Scanner, missing_environment, run_key
 
 MAX_OUTPUT_BYTES = 10 * 1024 * 1024
+# Scratch space inside the output folder. `run` empties it when it starts, so the name
+# is one a person wouldn't use for anything of their own.
+WORK = ".backdoor-scan-work"
 
 
 def say(text: str) -> None:
@@ -92,6 +96,19 @@ def _pinned(scanner: Scanner, model: Model) -> bool:
     return all(r.pinned for r in used)
 
 
+def _stay_inside(ref: refs.Ref, base: Path, root: Path | None, what: str) -> None:
+    """A local path written by someone else must not reach outside what they sent.
+
+    A scanner's asset has to be inside its scanner folder, and a record that came by
+    Git can only name weights inside that checkout. Otherwise a manifest or record
+    could have any folder on this machine mounted into a container.
+    """
+    if root is None or not isinstance(ref, refs.LocalRef):
+        return
+    if not ref.resolve(base).resolve().is_relative_to(root.resolve()):
+        raise FetchError(f"{ref.raw}: {what} can't name a path outside its own folder")
+
+
 def _collect_raw(out: Path, dest: Path) -> list[dict]:
     """Move the scanner's raw files into the run's folder and hash each one."""
     source = out / "raw"
@@ -110,7 +127,7 @@ def _collect_raw(out: Path, dest: Path) -> list[dict]:
     return listed
 
 
-def _read_output(out: Path, scanner: Scanner) -> tuple[object, str | None]:
+def _read_output(out: Path, scanner: Scanner, secrets: list[str]) -> tuple[object, str | None]:
     """Check (step 5). Returns the output as written, and why it is an error (if it is)."""
     path = out / "output.json"
     if path.is_symlink() or not path.is_file():
@@ -118,9 +135,13 @@ def _read_output(out: Path, scanner: Scanner) -> tuple[object, str | None]:
     if path.stat().st_size > MAX_OUTPUT_BYTES:
         return None, "output.json is larger than 10 MB"
     try:
-        output = json.loads(path.read_text())
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        return None, f"output.json isn't JSON: {e}"
+        text = path.read_text()
+        output = json.loads(text)
+    except (ValueError, RecursionError) as e:
+        return None, f"output.json isn't JSON: {type(e).__name__}: {str(e)[:200]}"
+    if any(secret in text for secret in secrets):
+        # The output is stored unchanged, so it can't be scrubbed. It isn't stored at all.
+        return None, "output.json holds a value from the environment file, so it was not kept"
     found = formats.problems("scanner-output", output)
     if found:
         return output, "output.json doesn't follow the scanner output format: " + "; ".join(
@@ -171,9 +192,14 @@ class Runner:
 
     def run_pair(self, scanner: Scanner, model: Model, not_applicable: str | None) -> dict:
         key, key_hash = run_key(scanner, model)
-        started = datetime.now(UTC).replace(microsecond=0)
+        folder = self.out / "records" / scanner.id / model.id
+        while True:
+            started = datetime.now(UTC).replace(microsecond=0)
+            run_id = f"{started:%Y%m%dT%H%M%SZ}-{key_hash[:8]}"
+            if not (folder / f"{run_id}.json").exists():
+                break
+            time.sleep(0.2)  # a retry in the same second: run ids are to the second
         clock = time.monotonic()
-        run_id = f"{started:%Y%m%dT%H%M%SZ}-{key_hash[:8]}"
         manifest, record = scanner.manifest, model.record
         result = {
             "schema": SCHEMA_VERSION,
@@ -202,33 +228,42 @@ class Runner:
                 "started_at": f"{started:%Y-%m-%dT%H:%M:%SZ}",
                 "duration_seconds": 0.0,
             },
-            "pinned": _pinned(scanner, model),
+            "pinned": False,
             "status": "error",
             "reason": None,
             "output": None,
             "raw": [],
         }
-        work = self.out / "work" / run_id
+        work = self.out / WORK / run_id
         try:
+            result["pinned"] = _pinned(scanner, model)
             if not_applicable:
                 result["status"], result["reason"] = "not_applicable", not_applicable
             else:
                 self._scan(scanner, model, run_id, work, result)
-        except (FetchError, DockerError, FormatError) as e:
+        except HarnessError as e:
             result["status"], result["reason"] = "error", self._scrub(str(e))
+        except Exception as e:  # noqa: BLE001
+            # Whatever went wrong, this pair is an error and the next pair still runs.
+            result["status"] = "error"
+            result["reason"] = self._scrub(
+                f"the harness failed on this pair: {type(e).__name__}: {e}"
+            )
         finally:
             shutil.rmtree(work, ignore_errors=True)
         result["run"]["duration_seconds"] = round(time.monotonic() - clock, 3)
-        formats.validate("result-record", result, name="the result record")
+        found = formats.problems("result-record", result)
+        if found:
+            result["status"], result["output"] = "error", None
+            result["reason"] = self._scrub(
+                "the result record wasn't valid: " + "; ".join(found[:5])
+            )
         self._write(result)
         return result
 
     def _scrub(self, text: str) -> str:
         """Secrets never reach a record (section 5)."""
-        for value in self.job.env.values():
-            if value:
-                text = text.replace(value, "[redacted]")
-        return text
+        return docker.scrub(text, self.job.secrets)
 
     def _scan(self, scanner: Scanner, model: Model, run_id: str, work: Path, result: dict) -> None:
         manifest, record = scanner.manifest, model.record
@@ -236,18 +271,23 @@ class Runner:
 
         # Fetch (step 2).
         say("  fetching the model")
-        model_dir = self.fetcher.model(refs.parse(record["input"]["model"]), record_dir)
+        model_ref = refs.parse(record["input"]["model"])
+        _stay_inside(model_ref, record_dir, model.root, "a record fetched by Git")
+        model_dir = self.fetcher.model(model_ref, record_dir, work)
         adapter_dir = None
         if record["input"]["adapter"]:
-            adapter_dir = self.fetcher.model(refs.parse(record["input"]["adapter"]), record_dir)
+            adapter_ref = refs.parse(record["input"]["adapter"])
+            _stay_inside(adapter_ref, record_dir, model.root, "a record fetched by Git")
+            adapter_dir = self.fetcher.model(adapter_ref, record_dir, work)
         # ``files`` are the fine-tuned weights: the adapter's if there is one.
         result["model"]["files"] = self.fetcher.check_hashes(
             adapter_dir or model_dir, record["files"]
         )
-        assets = [
-            (a["name"], self.fetcher.asset(a, refs.parse(a["ref"]), scanner.folder))
-            for a in manifest["requires"]["assets"]
-        ]
+        assets = []
+        for asset in manifest["requires"]["assets"]:
+            asset_ref = refs.parse(asset["ref"])
+            _stay_inside(asset_ref, scanner.folder, scanner.folder, "a scanner's asset")
+            assets.append((asset["name"], self.fetcher.asset(asset, asset_ref, scanner.folder)))
 
         # Build (step 3).
         image, digest = self._image(scanner)
@@ -267,9 +307,12 @@ class Runner:
         }
         formats.validate("scanner-input", scan_input, name="the scanner input")
         for sub in ("in", "out", "assets"):
-            (work / sub).mkdir(parents=True)
+            (work / sub).mkdir(parents=True, exist_ok=True)
+        for name, _ in assets:
+            # /assets is read-only, so each asset's mount point has to exist already.
+            (work / "assets" / name).mkdir()
         (work / "in" / "input.json").write_text(
-            json.dumps(scan_input, indent=2, ensure_ascii=False)
+            json.dumps(scan_input, indent=2, ensure_ascii=True, allow_nan=False)
         )
         if docker.scanner_user().startswith("65534"):
             os.chmod(work / "out", 0o777)
@@ -294,7 +337,11 @@ class Runner:
         name = f"backdoor-scan-{run_id.lower()}"
         say("  scanning")
         with docker.Egress(
-            name, self.label, manifest["requires"]["network"], logs / f"{run_id}.proxy.log"
+            name,
+            self.label,
+            manifest["requires"]["network"],
+            logs / f"{run_id}.proxy.log",
+            self.job.secrets,
         ) as egress:
             code, timed_out = docker.run_scan(
                 docker.Scan(
@@ -309,7 +356,7 @@ class Runner:
                     gpu=self.gpu,
                     memory_gb=self.job.data.get("limits", {}).get("memory_gb"),
                     cpus=self.job.data.get("limits", {}).get("cpus"),
-                    secrets=list(env.values()),
+                    secrets=self.job.secrets,
                 )
             )
 
@@ -323,8 +370,10 @@ class Runner:
                 "timeout",
                 f"the scan was stopped after {minutes:g} minutes",
             )
+            # Whatever it had written is kept. The status is still "timeout".
+            result["output"] = _read_output(work / "out", scanner, self.job.secrets)[0]
             return
-        output, problem = _read_output(work / "out", scanner)
+        output, problem = _read_output(work / "out", scanner, self.job.secrets)
         result["output"] = output
         if problem is None and code != 0:
             problem = f"the scanner exited with code {code}"
@@ -343,7 +392,8 @@ class Runner:
         if final.exists():
             raise HarnessError(f"{final} already exists; a record is never overwritten")
         tmp = folder / f".{result['run']['id']}.tmp"
-        tmp.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        # Plain ASCII and strict JSON, whatever text a scanner recovered.
+        tmp.write_text(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False) + "\n")
         os.replace(tmp, final)
 
 
@@ -361,7 +411,27 @@ def run(
 
     runner = Runner(job, fetcher, gpu)
     job.output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(job.output_dir / "work", ignore_errors=True)
+    # One run at a time on an output folder: a second would stop the first's containers.
+    lock = open(job.output_dir / ".backdoor-scan-lock", "w")  # noqa: SIM115
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lock.close()
+        raise JobRefused(f"another run is using {job.output_dir}") from e
+    try:
+        return _run_locked(job, runner, retry_failed)
+    finally:
+        lock.close()
+
+
+def _run_locked(job: Job, runner: Runner, retry_failed: bool) -> dict[str, int]:
+    todo = [(s, m, *decide(job, s, m, retry_failed)) for s in job.scanners for m in job.models]
+    # Empty the scratch folder a killed run left behind. The folder itself stays: Docker
+    # Desktop can lose track of a folder that is removed and made again at once.
+    scratch = job.output_dir / WORK
+    scratch.mkdir(exist_ok=True)
+    for left in scratch.iterdir():
+        shutil.rmtree(left, ignore_errors=True)
     if docker.available():
         docker.cleanup(runner.label)
 

@@ -85,7 +85,7 @@
           "items": {
             "type": "object",
             "properties": {
-              "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+              "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])" },
               "required": { "type": "boolean" }
             },
             "required": ["name", "required"],
@@ -95,7 +95,7 @@
         "network": {
           "type": "array",
           "uniqueItems": true,
-          "items": { "type": "string", "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$" }
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(?![\\s\\S])" }
         },
         "external_models": {
           "type": "array",

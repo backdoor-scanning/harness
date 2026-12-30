@@ -6,6 +6,7 @@ Every file that uses a format is validated with ``validate`` before the harness 
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from importlib import resources
 from pathlib import Path
@@ -15,7 +16,8 @@ import yaml
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
-from .errors import FormatError
+from . import refs
+from .errors import FormatError, ReferenceError_
 
 KINDS = (
     "job",
@@ -74,6 +76,20 @@ def problems(kind: str, data: Any) -> list[str]:
     if found:
         return found
     # Rules a JSON Schema can't express.
+    found += [f"{where}: not a finite number" for where in _not_finite(data)]
+    for where, ref, models_only in _references(kind, data):
+        try:
+            parsed = refs.parse(ref)
+        except ReferenceError_ as e:
+            found.append(f"{where}: {e}")
+            continue
+        weights = isinstance(parsed, refs.LocalRef) or (
+            isinstance(parsed, refs.HfRef) and parsed.repo_type == "model"
+        )
+        if models_only and not weights:
+            found.append(
+                f"{where}: model weights are named by a local path or an hf:// model reference"
+            )
     if kind == "scanner-limitations":
         ids = [entry["id"] for entry in data["limitations"]]
         found += [
@@ -100,6 +116,50 @@ def problems(kind: str, data: Any) -> list[str]:
     return found
 
 
+def _not_finite(data: Any, where: str = "") -> list[str]:
+    """NaN and infinity aren't JSON, so no file may hold them."""
+    if isinstance(data, float) and not math.isfinite(data):
+        return [where or "(top level)"]
+    if isinstance(data, dict):
+        return [w for k, v in data.items() for w in _not_finite(v, f"{where}/{k}".lstrip("/"))]
+    if isinstance(data, list):
+        return [w for i, v in enumerate(data) for w in _not_finite(v, f"{where}/{i}".lstrip("/"))]
+    return []
+
+
+def _references(kind: str, data: dict) -> list[tuple[str, str, bool]]:
+    """Every reference in a file: where it is, its text, and whether it must name weights."""
+    if kind == "job":
+        found = [(f"scanners/{i}/ref", s["ref"], False) for i, s in enumerate(data["scanners"])]
+        return found + [
+            (f"models/{i}/records", m["records"], False) for i, m in enumerate(data["models"])
+        ]
+    if kind == "scanner-manifest":
+        return [
+            (f"requires/assets/{i}/ref", a["ref"], False)
+            for i, a in enumerate(data["requires"]["assets"])
+        ]
+    if kind == "model-record":
+        found = [("input/model", data["input"]["model"], True)]
+        if data["input"]["adapter"] is not None:
+            found.append(("input/adapter", data["input"]["adapter"], True))
+        return found
+    if kind == "result-record":
+        found = [
+            ("scanner/ref", data["scanner"]["ref"], False),
+            ("model/record_ref", data["model"]["record_ref"], False),
+            ("model/model", data["model"]["model"], True),
+        ]
+        if data["model"]["adapter"] is not None:
+            found.append(("model/adapter", data["model"]["adapter"], True))
+        return found
+    return []
+
+
+def _no_constants(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def validate(kind: str, data: Any, name: str = "file") -> Any:
     found = problems(kind, data)
     if found:
@@ -115,9 +175,9 @@ def load(path: Path) -> Any:
         raise FormatError(f"can't read {path}: {e.strerror}") from e
     try:
         if str(path).endswith(".json"):
-            return json.loads(text)
+            return json.loads(text, parse_constant=_no_constants)
         return yaml.safe_load(text)
-    except (yaml.YAMLError, json.JSONDecodeError) as e:
+    except (yaml.YAMLError, ValueError, RecursionError) as e:
         raise FormatError(f"{path} can't be parsed: {e}") from e
 
 
@@ -156,6 +216,8 @@ def record_folder_problems(folder: Path) -> list[str]:
     paths = sorted(folder.glob("*.yaml"))
     if not folder.is_dir():
         return [f"{folder}: not a folder"]
+    if not paths:
+        return [f"{folder}: no records (*.yaml) in it"]
     for path in paths:
         try:
             record = load_valid("model-record", path)

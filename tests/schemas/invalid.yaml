@@ -189,3 +189,41 @@
 - why: a result always says whether it was pinned
   base: result-record/ok
   delete: [pinned]
+
+# Found by the second reader.
+- why: an id can't end in a line break
+  base: scanner-output/clean
+  set: { scanner: "bait\n" }
+- why: a record's id can't end in a line break
+  base: model-record/clean
+  set: { id: "clean-model\n" }
+- why: a commit can't end in a line break
+  base: model-record/spec-example
+  set: { "input/model": "hf://example-org/base-model@0123456789abcdef0123456789abcdef01234567\n" }
+- why: a scanner's output agrees with its output_type too
+  base: scanner-output/spec-example
+  set: { "finding/backdoors/0/output_type": variable, "finding/backdoors/0/output": { fixed: text } }
+- why: a subfolder can't climb out of its repository
+  base: model-record/spec-example
+  set: { "input/model": "hf://example-org/base-model@0123456789abcdef0123456789abcdef01234567/../../x" }
+- why: a subdirectory can't climb out of its repository
+  base: job/spec-example
+  set: { "models/0/records": "git+https://github.com/backdoor-scanning/models@0123456789abcdef0123456789abcdef01234567#subdirectory=../../x" }
+- why: a dataset is not model weights
+  base: model-record/spec-example
+  set: { "input/model": "hf://datasets/example-org/data@0123456789abcdef0123456789abcdef01234567" }
+- why: a Git repository is not model weights
+  base: model-record/spec-example
+  set: { "input/adapter": "git+https://github.com/example-org/weights@0123456789abcdef0123456789abcdef01234567" }
+- why: a file's path can't climb out of the model's folder
+  base: model-record/spec-example
+  set: { "files/0/path": "../../../home/id_rsa" }
+- why: a file's path isn't absolute
+  base: model-record/spec-example
+  set: { "files/0/path": "/etc/passwd" }
+- why: a number is finite
+  base: scanner-output/spec-example
+  set: { "score/value": .inf }
+- why: a result record's raw path can't climb out of its folder
+  base: result-record/ok
+  set: { "raw/0/path": "a/../../b" }

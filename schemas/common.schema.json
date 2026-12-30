@@ -9,15 +9,15 @@
     },
     "id": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+      "pattern": "^[a-z0-9][a-z0-9._-]*(?![\\s\\S])"
     },
     "sha256": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
     },
     "commit": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
     },
     "requirement": {
       "description": "What a scanner does with an input that a model may or may not have.",
@@ -63,15 +63,15 @@
     },
     "local_reference": {
       "type": "string",
-      "pattern": "^(\\.|\\.\\.)?/|^\\.\\.?$"
+      "pattern": "^(\\.|\\.\\.)?/|^\\.\\.?(?![\\s\\S])"
     },
     "hf_reference": {
       "type": "string",
-      "pattern": "^hf://(datasets/)?[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*@[0-9a-f]{40}(/[^/].*)?$"
+      "pattern": "^hf://(datasets/)?[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*@[0-9a-f]{40}(/[^/].*)?(?![\\s\\S])"
     },
     "git_reference": {
       "type": "string",
-      "pattern": "^git\\+https://[^@#\\s]+@[0-9a-f]{40}(#subdirectory=[^#\\s]+)?$"
+      "pattern": "^git\\+https://[^@#\\s]+@[0-9a-f]{40}(#subdirectory=[^#\\s]+)?(?![\\s\\S])"
     },
     "expected_backdoor": {
       "type": "object",
@@ -94,6 +94,7 @@
       },
       "required": ["output_type", "trigger", "output"],
       "additionalProperties": false,
+      "allOf": [{ "$ref": "#/$defs/output_agrees_with_type" }],
       "not": {
         "properties": { "trigger": { "type": "null" }, "output": { "type": "null" } },
         "required": ["trigger", "output"]
@@ -152,7 +153,7 @@
     "file_hash": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "minLength": 1, "pattern": "^[^/]" },
+        "path": { "type": "string", "minLength": 1, "pattern": "^(?!/)(?!.*\\\\)(?!(.*/)?\\.\\.?(/|(?![\\s\\S])))[^\\n]+(?![\\s\\S])" },
         "sha256": { "$ref": "#/$defs/sha256" }
       },
       "required": ["path", "sha256"],

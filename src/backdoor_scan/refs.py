@@ -49,7 +49,7 @@ Ref = LocalRef | HfRef | GitRef
 
 
 def _check_commit(ref: str, commit: str) -> None:
-    if not _COMMIT.match(commit):
+    if not _COMMIT.fullmatch(commit):
         raise ReferenceError_(
             f"reference {ref!r} must pin a full 40-character commit hash, not {commit!r}: "
             "a branch or tag name is refused, because results have to say exactly what was run"
@@ -66,6 +66,10 @@ def parse(ref: str) -> Ref:
     """Parse a reference string, or raise ReferenceError_ saying what is wrong with it."""
     if not isinstance(ref, str) or not ref:
         raise ReferenceError_(f"a reference must be a non-empty string, not {ref!r}")
+    if any(c in ref for c in "\n\r\0") or (
+        ref.startswith(("hf://", "git+")) and any(c.isspace() for c in ref)
+    ):
+        raise ReferenceError_(f"reference {ref!r} has a space or line break in it")
 
     if ref.startswith("hf://"):
         rest = ref[len("hf://") :]
@@ -80,7 +84,7 @@ def parse(ref: str) -> Ref:
         repo_id, _, after = rest.partition("@")
         commit, _, subfolder = after.partition("/")
         names = repo_id.split("/")
-        if len(names) != 2 or not all(_HF_NAME.match(n) for n in names):
+        if len(names) != 2 or not all(_HF_NAME.fullmatch(n) for n in names):
             raise ReferenceError_(f"reference {ref!r} must name a repository as org/name")
         _check_commit(ref, commit)
         if subfolder:

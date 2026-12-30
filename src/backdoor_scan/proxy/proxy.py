@@ -37,7 +37,10 @@ async def handle(reader, writer):
         return
     parts = head.split(b"\r\n", 1)[0].decode("latin-1").split()
     if len(parts) != 3 or parts[0].upper() != "CONNECT":
-        return await refuse(writer, f"not a CONNECT request: {' '.join(parts[:2])[:200]}")
+        # Only the method is logged: a URL can carry a key.
+        return await refuse(
+            writer, f"not a CONNECT request ({parts[0][:10] if parts else 'empty'})"
+        )
     host, _, port = parts[1].rpartition(":")
     host = host.lower().strip("[]")
     if port != "443" or host not in ALLOWED:

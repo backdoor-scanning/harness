@@ -61,6 +61,11 @@ def _short(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def _made(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 def _allowed(name: str, patterns) -> bool:
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
@@ -78,10 +83,10 @@ class Fetcher:
         if isinstance(ref, LocalRef):
             path = ref.resolve(base_dir)
             if not path.is_dir():
-                raise FetchError(f"{ref.raw}: no folder at {path}")
+                raise FetchError(f"{ref.raw}: no such folder")
             return path
         if isinstance(ref, GitRef):
-            root = self._git_checkout(ref)
+            root = self.git_root(ref)
             path = root / ref.subdirectory if ref.subdirectory else root
             if not path.is_dir():
                 raise FetchError(
@@ -92,7 +97,8 @@ class Fetcher:
             f"{ref.raw}: a folder is named by a local path or a git+https:// reference"
         )
 
-    def _git_checkout(self, ref: GitRef) -> Path:
+    def git_root(self, ref: GitRef) -> Path:
+        """The checkout of a Git reference's repository, fetched once and never changed."""
         dest = self.cache / "git" / f"{_short(ref.url)}-{ref.commit}"
         if (dest / ".backdoor-scan-complete").is_file():
             return dest
@@ -164,8 +170,13 @@ class Fetcher:
 
     # -- models and adapters --------------------------------------------------------------
 
-    def model(self, ref: Ref, base_dir: Path) -> Path:
-        """Stage a model or adapter: a folder with only the allowed files in it."""
+    def model(self, ref: Ref, base_dir: Path, scratch: Path) -> Path:
+        """Stage a model or adapter: a folder with only the allowed files in it.
+
+        A pinned model is staged once, in the cache, and then never touched: other jobs
+        may be reading it. A local folder can change, so it is staged again for each
+        run, under ``scratch``.
+        """
         if isinstance(ref, GitRef):
             raise FetchError(
                 f"{ref.raw}: model weights are named by a local path or an hf:// reference"
@@ -180,7 +191,7 @@ class Fetcher:
         else:
             source = ref.resolve(base_dir)
             if not source.is_dir():
-                raise FetchError(f"{ref.raw}: no folder at {source}")
+                raise FetchError(f"{ref.raw}: no such folder")
             names = sorted(
                 p.name
                 for p in source.iterdir()
@@ -188,20 +199,32 @@ class Fetcher:
             )
         if not any(n.endswith(".safetensors") for n in names):
             raise FetchError(f"{ref.raw}: no safetensors weights; other weight formats are refused")
-        return self._stage(ref.raw, source, names)
+        if isinstance(ref, HfRef):
+            stage = self.cache / "staged" / _short(ref.raw + "\0" + "\0".join(self.model_patterns))
+            if (stage / ".backdoor-scan-complete").is_file():
+                return stage / "files"
+            building = Path(tempfile.mkdtemp(prefix="stage-", dir=_made(stage.parent)))
+            os.chmod(building, 0o755)
+            self._link(source, names, _made(building / "files"))
+            (building / ".backdoor-scan-complete").write_text(ref.raw + "\n")
+            try:
+                building.rename(stage)
+            except OSError:  # another job staged the same model first
+                shutil.rmtree(building, ignore_errors=True)
+            return stage / "files"
+        stage = Path(tempfile.mkdtemp(prefix="stage-", dir=_made(scratch)))
+        os.chmod(stage, 0o755)
+        self._link(source, names, stage)
+        return stage
 
-    def _stage(self, key: str, source: Path, names: list[str]) -> Path:
-        stage = self.cache / "staged" / _short(key + "\0" + "\0".join(self.model_patterns))
-        if stage.exists():
-            shutil.rmtree(stage)
-        stage.mkdir(parents=True)
+    @staticmethod
+    def _link(source: Path, names: list[str], stage: Path) -> None:
         for name in names:
             src = (source / name).resolve()
             try:
                 os.link(src, stage / name)
             except OSError:
                 shutil.copy2(src, stage / name)
-        return stage
 
     @staticmethod
     def check_hashes(staged: Path, files: list[dict]) -> list[dict]:
@@ -209,6 +232,8 @@ class Fetcher:
         checked = []
         for entry in files:
             path = staged / entry["path"]
+            if not path.resolve().is_relative_to(staged.resolve()):
+                raise FetchError(f"{entry['path']}: not a path inside the model's folder")
             if not path.is_file():
                 raise FetchError(f"{entry['path']}: the record lists it, and it wasn't fetched")
             actual = sha256_file(path)

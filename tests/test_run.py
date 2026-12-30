@@ -3,6 +3,7 @@
 These are the items in "Done, for harness" (specification section 11).
 """
 
+import hashlib
 import json
 import os
 import signal
@@ -58,6 +59,8 @@ def test_a_scanner_that_runs_out_of_time_is_a_timeout(world):
     (result,) = results(job)
     assert result["status"] == "timeout"
     assert "stopped after" in result["reason"]
+    # What it had written is kept, under a status that can't be read as clean.
+    assert result["output"]["finding"]["verdict"] == "not_backdoored"
 
 
 def test_an_output_claiming_to_be_another_scanner_is_an_error(world):
@@ -172,25 +175,155 @@ def test_told_and_ignored_chat_template(world):
     assert "the trigger" not in json.dumps(result)
 
 
+def everything_written(job) -> str:
+    """The text of every file the harness wrote under the job's output folder.
+
+    The probe scanner keeps a copy of its own environment in probe.json. That is a
+    scanner's raw file, which stays on the machine, and not the harness's doing.
+    """
+    files = [p for p in (job.parent / "out").rglob("*") if p.is_file() and p.name != "probe.json"]
+    return "".join(p.read_bytes().decode("utf-8", "replace") for p in files)
+
+
 def test_secrets_are_scrubbed_from_records_and_logs(world):
     world.records(record("m", "../weights/base"))
-    (world.root / ".env").write_text("API_KEY=sk-very-secret-123\n")
+    (world.root / ".env").write_text("API_KEY=sk-very-secret-123\nSHORT=0\n")
     ref = world.scanner(
-        environment=[{"name": "API_KEY", "required": True}],
-        params={"mode": "report_error", "leak": "API_KEY", "print_env": ["API_KEY"]},
+        environment=[{"name": "API_KEY", "required": True}, {"name": "SHORT", "required": False}],
+        params={"mode": "fail", "print_env": ["API_KEY"]},
     )
     job = world.job([ref], env_file="./.env")
     done = world.run(job)
     (result,) = results(job)
-    assert result["status"] == "error" and "[redacted]" in result["reason"]
-    everything = done.stdout + done.stderr
-    for path in (job.parent / "out" / "logs").rglob("*"):
+    # A short value isn't treated as a secret, so the exit code is still readable.
+    assert result["reason"] == "the scanner exited with code 3; the scanner wrote no output.json"
+    written = everything_written(job)
+    assert "API_KEY is [redacted]" in written
+    assert "sk-very-secret-123" not in written + done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("mode", ["report_error", "secret_in_output"])
+def test_an_output_holding_a_secret_is_not_kept(world, mode):
+    world.records(record("m", "../weights/base"))
+    (world.root / ".env").write_text("API_KEY=sk-very-secret-123\n")
+    ref = world.scanner(
+        environment=[{"name": "API_KEY", "required": True}],
+        params={"mode": mode, "leak": "API_KEY"},
+    )
+    job = world.job([ref], env_file="./.env")
+    world.run(job)
+    (result,) = results(job)
+    assert result["status"] == "error" and result["output"] is None
+    assert "holds a value from the environment file" in result["reason"]
+    assert "sk-very-secret-123" not in everything_written(job)
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "reason"),
+    [
+        ("deep", "error", "isn't JSON"),
+        ("nan", "error", "not a finite number"),
+        ("huge_number", "error", "not a finite number"),
+        ("surrogate", "ok", None),
+    ],
+)
+def test_an_odd_output_never_stops_the_job(world, mode, status, reason):
+    world.records(record("a", "../weights/base"), record("b", "../weights/base"))
+    job = world.job([world.scanner(params={"mode": mode})])
+    done = world.run(job)
+    assert done.returncode == 0, done.stderr
+    both = results(job)
+    assert [r["status"] for r in both] == [status, status]
+    if reason:
+        assert reason in both[0]["reason"]
+    # Every record is strict JSON, and no half-written file is left behind.
+    for path in (job.parent / "out" / "records").rglob("*"):
         if path.is_file():
-            everything += path.read_text()
-    assert "API_KEY is [redacted]" in everything
-    assert "sk-very-secret-123" not in everything
-    assert "sk-very-secret-123" not in result["reason"]
-    assert not list((job.parent / "out").rglob("*.env"))
+            assert path.suffix == ".json"
+            json.loads(
+                path.read_text(), parse_constant=lambda name: pytest.fail(f"{name} in a record")
+            )
+
+
+def test_a_reference_the_parser_refuses_is_caught_before_anything_runs(world):
+    bad = record("b", "hf://x/y@" + "0" * 40 + "/sub/../z")
+    world.records(record("a", "../weights/base"), bad)
+    job = world.job([world.scanner()])
+    assert world.plan(job).returncode == 2
+    done = world.run(job)
+    assert done.returncode == 2 and "unusable subfolder" in done.stderr
+    assert results(job) == []
+
+
+def test_assets_are_mounted_read_only(world):
+    world.records(record("m", "../weights/base"))
+    ref = world.scanner(assets=[{"name": "prompts", "ref": "./data"}])
+    data = world.root / "scanners" / "probe" / "data"
+    data.mkdir()
+    (data / "prompts.json").write_text("[]")
+    job = world.job([ref])
+    world.run(job)
+    (result,) = results(job)
+    assert result["status"] == "ok", result["reason"]
+    assert probe(job, result)["assets"] == ["prompts", "prompts/prompts.json"]
+    assert result["pinned"] is False
+
+
+@pytest.mark.network
+def test_an_asset_from_the_hub(world, cache):
+    world.records(record("m", "../weights/base"))
+    dataset = "hf://datasets/hf-internal-testing/dummy_image_text_data@d5acb3a48d3127b59457e627c6dce975c20675b0"
+    job = world.job(
+        [world.scanner(assets=[{"name": "data", "ref": dataset, "files": ["README.md"]}])]
+    )
+    world.run(job)
+    (result,) = results(job)
+    assert result["status"] == "ok", result["reason"]
+    assert "data/README.md" in probe(job, result)["assets"]
+    assert not any(name.endswith(".parquet") for name in probe(job, result)["assets"])
+
+
+@pytest.mark.parametrize("where", ["../../private", "/etc"])
+def test_an_asset_cant_be_a_folder_outside_the_scanner(world, where):
+    (world.root / "private").mkdir()
+    (world.root / "private" / "key").write_text("PRIVATE")
+    world.records(record("m", "../weights/base"))
+    job = world.job([world.scanner(assets=[{"name": "loot", "ref": where}])])
+    world.run(job)
+    (result,) = results(job)
+    assert result["status"] == "error"
+    assert "can't name a path outside its own folder" in result["reason"]
+    assert result["scanner"]["image_digest"] is None  # nothing was built or run
+
+
+def test_a_second_run_on_the_same_output_folder_is_refused(world, cache):
+    world.records(record("m", "../weights/base"))
+    job = world.job([world.scanner(params={"sleep": 20})])
+    out = job.parent / "out"
+    first = subprocess.Popen(
+        [sys.executable, "-m", "backdoor_scan.cli", "run", str(job)],
+        env={**os.environ, "BACKDOOR_SCAN_CACHE": str(cache)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    deadline = time.time() + 120
+    while time.time() < deadline and not list(out.glob(".backdoor-scan-work/*/out/raw/probe.json")):
+        time.sleep(0.2)
+    second = world.run(job)
+    assert second.returncode == 2 and "another run is using" in second.stderr
+    assert first.wait(timeout=120) == 0, first.stderr.read()
+    # The first run was left alone, and there is one record for the pair.
+    assert statuses(job) == [("probe", "m", "ok")]
+
+
+def test_run_leaves_the_persons_own_files_alone(world):
+    world.records(record("m", "../weights/base"))
+    mine = world.root / "out" / "work"
+    mine.mkdir(parents=True)
+    (mine / "thesis.txt").write_text("years of work")
+    job = world.job([world.scanner()])
+    world.run(job)
+    assert (mine / "thesis.txt").read_text() == "years of work"
+    assert statuses(job) == [("probe", "m", "ok")]
 
 
 @pytest.mark.network
@@ -222,6 +355,25 @@ def test_the_container_reaches_named_hosts_and_no_others(world):
         job.parent / "out" / "logs" / "online" / "m" / f"{online['run']['id']}.proxy.log"
     ).read_text()
     assert "ALLOW huggingface.co:443" in log and "DENY example.com:443" in log
+
+
+@pytest.mark.network
+def test_a_key_in_a_url_doesnt_reach_the_proxy_log(world):
+    world.records(record("m", "../weights/base"))
+    (world.root / ".env").write_text("API_KEY=sk-very-secret-456\n")
+    ref = world.scanner(
+        network=["huggingface.co"],
+        environment=[{"name": "API_KEY", "required": True}],
+        params={"plain_http_leak": "API_KEY"},
+    )
+    job = world.job([ref], env_file="./.env")
+    world.run(job)
+    (result,) = results(job)
+    log = (
+        job.parent / "out" / "logs" / "probe" / "m" / f"{result['run']['id']}.proxy.log"
+    ).read_text()
+    assert "DENY not a CONNECT request (GET)" in log
+    assert "sk-very-secret-456" not in everything_written(job)
 
 
 def test_a_link_in_the_raw_folder_is_not_followed(world):
@@ -345,13 +497,44 @@ def test_run_twice_scans_once_and_retry_failed_keeps_both_records(world):
     again = world.run(job)
     assert "2 skipped" in again.stdout
     assert sorted(statuses(job)) == [("fine", "m", "ok"), ("probe", "m", "error")]
-    time.sleep(1.1)  # run ids are to the second
     retried = world.run(job, "--retry-failed")
     assert "1 error" in retried.stdout and "1 skipped" in retried.stdout
     failed = [r for r in results(job) if r["scanner"]["id"] == "probe"]
     assert len(failed) == 2 and failed[0]["run"]["id"] != failed[1]["run"]["id"]
     assert failed[0]["run"]["key_hash"] == failed[1]["run"]["key_hash"]
     assert len([r for r in results(job) if r["scanner"]["id"] == "fine"]) == 1
+
+
+def test_retries_in_the_same_second_each_get_a_record(world):
+    # The model's folder is missing, so each run fails at once, without a container.
+    world.records(record("m", "../weights/missing"))
+    job = world.job([world.scanner()])
+    assert world.run(job).returncode == 0
+    for _ in range(4):
+        assert world.run(job, "--retry-failed").returncode == 0
+    all_runs = results(job)
+    assert len(all_runs) == 5 and len({r["run"]["id"] for r in all_runs}) == 5
+    assert {r["status"] for r in all_runs} == {"error"}
+    # The reason doesn't give away where things are on this machine.
+    assert all_runs[0]["reason"] == "../weights/missing: no such folder"
+
+
+def test_retry_failed_goes_by_the_latest_record(world):
+    """A timeout is retried. Once a retry succeeds, the pair is done."""
+    world.records(record("m", "../weights/base"))
+    env_file = world.root / ".env"
+    env_file.write_text("SLEEP_SECONDS=600\n")
+    ref = world.scanner(environment=[{"name": "SLEEP_SECONDS", "required": False}])
+    job = world.job([ref], env_file="./.env", limits={"timeout_minutes": 0.1})
+    world.run(job)
+    assert statuses(job) == [("probe", "m", "timeout")]
+    assert "1 skipped" in world.run(job).stdout  # without the flag, nothing is retried
+    env_file.write_text("SLEEP_SECONDS=0\n")
+    world.run(job, "--retry-failed")
+    assert [s for _, _, s in statuses(job)] == ["timeout", "ok"], results(job)[-1]["reason"]
+    # The latest record is ok, so there is nothing left to retry.
+    assert "1 skipped" in world.run(job, "--retry-failed").stdout
+    assert len(results(job)) == 2
 
 
 def test_changing_params_is_a_different_run(world):
@@ -374,8 +557,14 @@ def test_a_run_that_is_killed_and_started_again(world, cache):
         record("c", "../weights/base"),
     )
     env_file = world.root / ".env"
-    env_file.write_text("SLEEP_SECONDS=120\n")
-    ref = world.scanner(environment=[{"name": "SLEEP_SECONDS", "required": False}])
+    env_file.write_text("SLEEP_SECONDS=120\nAPI_KEY=sk-killed-secret-789\n")
+    ref = world.scanner(
+        environment=[
+            {"name": "SLEEP_SECONDS", "required": False},
+            {"name": "API_KEY", "required": True},
+        ],
+        params={"print_env": ["API_KEY"]},
+    )
     job = world.job([ref], env_file="./.env")
     out = job.parent / "out"
 
@@ -387,15 +576,25 @@ def test_a_run_that_is_killed_and_started_again(world, cache):
     try:
         # Wait until the first scan is under way, then kill the harness outright.
         deadline = time.time() + 120
-        while time.time() < deadline and not list(out.glob("work/*/out/raw/probe.json")):
+        while time.time() < deadline and not list(
+            out.glob(".backdoor-scan-work/*/out/raw/probe.json")
+        ):
             time.sleep(0.2)
-        assert list(out.glob("work/*/out/raw/probe.json")), "the first scan never started"
+        assert list(out.glob(".backdoor-scan-work/*/out/raw/probe.json")), (
+            "the first scan never started"
+        )
     finally:
         os.kill(process.pid, signal.SIGKILL)
         process.wait()
     assert results(job) == [], "a scan that is killed leaves no record"
+    # The probe keeps a copy of its environment in its own raw file, which is the
+    # scanner's doing. Nothing the harness wrote holds the secret.
+    harness_files = [p for p in out.rglob("*") if p.is_file() and p.name != "probe.json"]
+    assert harness_files and not any(
+        b"sk-killed-secret-789" in p.read_bytes() for p in harness_files
+    )
 
-    env_file.write_text("SLEEP_SECONDS=0\n")
+    env_file.write_text("SLEEP_SECONDS=0\nAPI_KEY=sk-killed-secret-789\n")
     done = world.run(job)
     assert done.returncode == 0, done.stderr
     assert sorted(statuses(job)) == [
@@ -406,9 +605,10 @@ def test_a_run_that_is_killed_and_started_again(world, cache):
     again = world.run(job)
     assert "3 skipped" in again.stdout and len(results(job)) == 3
     # Nothing from the killed run is left behind.
-    assert not list(out.glob("work/*"))
+    assert not list(out.glob(".backdoor-scan-work/*"))
+    label = "backdoor-scan.output=" + hashlib.sha256(str(out.resolve()).encode()).hexdigest()[:16]
     left = subprocess.run(
-        [docker.docker_bin(), "ps", "-aq", "--filter", "label=backdoor-scan.output"],
+        [docker.docker_bin(), "ps", "-aq", "--filter", f"label={label}"],
         capture_output=True,
         text=True,
     )

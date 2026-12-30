@@ -11,7 +11,7 @@
         "id": { "$ref": "common.schema.json#/$defs/id" },
         "ref": { "$ref": "common.schema.json#/$defs/reference" },
         "implementation_commit": { "oneOf": [{ "$ref": "common.schema.json#/$defs/commit" }, { "type": "null" }] },
-        "image_digest": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" }
+        "image_digest": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])" }
       },
       "required": ["id", "ref", "implementation_commit", "image_digest"],
       "additionalProperties": false
@@ -35,7 +35,7 @@
     "run": {
       "type": "object",
       "properties": {
-        "id": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$" },
+        "id": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}(?![\\s\\S])" },
         "key": {
           "type": "object",
           "properties": {
@@ -53,7 +53,7 @@
         "hardware": { "type": "object" },
         "told": { "type": "array", "uniqueItems": true, "items": { "$ref": "common.schema.json#/$defs/told_item" } },
         "params": { "type": "object" },
-        "started_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+        "started_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z(?![\\s\\S])" },
         "duration_seconds": { "type": "number", "minimum": 0 }
       },
       "required": ["id", "key", "key_hash", "harness_version", "hardware", "told", "params", "started_at", "duration_seconds"],

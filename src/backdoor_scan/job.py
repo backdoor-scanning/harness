@@ -30,6 +30,7 @@ class Model:
     records_ref: refs.Ref
     path: Path  # the record's file: local references in it are relative to its folder
     record: dict
+    root: Path | None = None  # the checkout the record came from, if it came by Git
 
     @property
     def id(self) -> str:
@@ -44,6 +45,12 @@ class Job:
     failed_scanners: list[tuple[str, str]]  # reference, why it couldn't be loaded
     models: list[Model]
     env: dict[str, str]
+
+    @property
+    def secrets(self) -> list[str]:
+        """Values to keep out of records and logs: everything in the environment file
+        that is long enough to be a secret (a value like "0" would blank out half a log)."""
+        return [value for value in self.env.values() if len(value) >= 6]
 
     @property
     def base_dir(self) -> Path:
@@ -164,8 +171,9 @@ def load(path: Path, fetcher: Fetcher) -> Job:
         missing = [i for i in wanted if i not in records]
         if missing:
             raise JobRefused(f"{entry['records']} has no record for: {', '.join(missing)}")
+        root = fetcher.git_root(ref) if isinstance(ref, refs.GitRef) else None
         for record_id in wanted:
-            models.append(Model(ref, records[record_id], formats.load(records[record_id])))
+            models.append(Model(ref, records[record_id], formats.load(records[record_id]), root))
     model_ids = [m.id for m in models]
     twice = sorted({i for i in model_ids if model_ids.count(i) > 1})
     if twice:

@@ -233,7 +233,7 @@ def test_only_weights_config_and_tokenizer_files_are_staged(tmp_path):
     source = make_model(tmp_path / "model")
     (source / "link.safetensors").symlink_to("/etc/passwd")
     fetcher = Fetcher(tmp_path / "cache")
-    staged = fetcher.model(refs.parse("./model"), tmp_path)
+    staged = fetcher.model(refs.parse("./model"), tmp_path, tmp_path / "scratch")
     assert sorted(p.name for p in staged.iterdir()) == [
         "config.json",
         "model.safetensors",
@@ -241,7 +241,7 @@ def test_only_weights_config_and_tokenizer_files_are_staged(tmp_path):
     ]
     # By hand, a person can let one more file through.
     more = Fetcher(tmp_path / "cache", ("pytorch_model.bin",)).model(
-        refs.parse("./model"), tmp_path
+        refs.parse("./model"), tmp_path, tmp_path / "scratch"
     )
     assert "pytorch_model.bin" in {p.name for p in more.iterdir()}
 
@@ -252,13 +252,13 @@ def test_a_model_without_safetensors_weights_is_refused(tmp_path):
     (folder / "pytorch_model.bin").write_bytes(b"pickle")
     (folder / "config.json").write_text("{}")
     with pytest.raises(FetchError, match="no safetensors"):
-        Fetcher(tmp_path / "cache").model(refs.parse("./model"), tmp_path)
+        Fetcher(tmp_path / "cache").model(refs.parse("./model"), tmp_path, tmp_path / "scratch")
 
 
 def test_a_file_whose_sha256_doesnt_match_is_refused(tmp_path):
     source = make_model(tmp_path / "model")
     fetcher = Fetcher(tmp_path / "cache")
-    staged = fetcher.model(refs.parse("./model"), tmp_path)
+    staged = fetcher.model(refs.parse("./model"), tmp_path, tmp_path / "scratch")
     good = __import__("backdoor_scan.fetch", fromlist=["sha256_file"]).sha256_file(
         source / "model.safetensors"
     )
@@ -269,3 +269,98 @@ def test_a_file_whose_sha256_doesnt_match_is_refused(tmp_path):
         fetcher.check_hashes(staged, [{"path": "model.safetensors", "sha256": "0" * 64}])
     with pytest.raises(FetchError, match="wasn't fetched"):
         fetcher.check_hashes(staged, [{"path": "pytorch_model.bin", "sha256": "0" * 64}])
+
+
+# -- findings from the second reader ------------------------------------------------------
+
+
+def test_a_files_path_cant_leave_the_models_folder(tmp_path):
+    make_model(tmp_path / "model")
+    (tmp_path / "private.txt").write_text("PRIVATE")
+    fetcher = Fetcher(tmp_path / "cache")
+    staged = fetcher.model(refs.parse("./model"), tmp_path, tmp_path / "scratch")
+    up = "../" * len(staged.relative_to(tmp_path).parts) + "private.txt"
+    assert (staged / up).resolve() == (tmp_path / "private.txt").resolve()
+    with pytest.raises(FetchError, match="not a path inside"):
+        fetcher.check_hashes(staged, [{"path": up, "sha256": "0" * 64}])
+
+
+def test_a_local_model_is_staged_afresh_for_each_run(tmp_path):
+    """Two jobs can't empty each other's /model: each run has its own staged folder."""
+    make_model(tmp_path / "model")
+    fetcher = Fetcher(tmp_path / "cache")
+    first = fetcher.model(refs.parse("./model"), tmp_path, tmp_path / "run-1")
+    second = fetcher.model(refs.parse("./model"), tmp_path, tmp_path / "run-2")
+    assert first != second
+    assert sorted(p.name for p in first.iterdir()) == sorted(p.name for p in second.iterdir())
+    assert (first / "model.safetensors").is_file()
+
+
+@pytest.mark.network
+def test_a_pinned_model_is_staged_once_and_never_rebuilt(tmp_path):
+    ref = refs.parse(
+        "hf://hf-internal-testing/tiny-random-gpt2@71034c5d8bde858ff824298bdedc65515b97d2b9"
+    )
+    fetcher = Fetcher(tmp_path / "cache")
+    first = fetcher.model(ref, tmp_path, tmp_path / "run-1")
+    marker = first / "seen-by-a-running-scan"
+    marker.write_text("x")
+    assert fetcher.model(ref, tmp_path, tmp_path / "run-2") == first
+    assert marker.is_file(), "the staged folder was rebuilt under a job that was using it"
+    assert "pytorch_model.bin" not in {p.name for p in first.iterdir()}
+
+
+def test_paths_written_by_someone_else_stay_inside_what_they_sent(tmp_path):
+    from backdoor_scan.runner import _stay_inside
+
+    checkout = tmp_path / "checkout"
+    (checkout / "records").mkdir(parents=True)
+    inside, outside = refs.parse("../weights"), refs.parse("../../elsewhere")
+    _stay_inside(inside, checkout / "records", checkout, "a record")
+    for bad in (outside, refs.parse("/etc")):
+        with pytest.raises(FetchError, match="outside its own folder"):
+            _stay_inside(bad, checkout / "records", checkout, "a record")
+    # A record folder on this machine is the person's own: it may point anywhere.
+    _stay_inside(outside, checkout / "records", None, "a record")
+    # A remote reference is not a path.
+    _stay_inside(refs.parse(f"hf://org/name@{COMMIT}"), checkout, checkout, "a record")
+
+
+def test_numbers_that_arent_json_are_refused(tmp_path):
+    from backdoor_scan import formats
+    from backdoor_scan.errors import FormatError
+
+    path = tmp_path / "output.json"
+    path.write_text('{"value": NaN}')
+    with pytest.raises(FormatError, match="NaN is not JSON"):
+        formats.load(path)
+    path.write_text("[" * 100000)
+    with pytest.raises(FormatError):
+        formats.load(path)
+    output = {
+        "schema": "0.1.0",
+        "scanner": "x",
+        "status": "ok",
+        "finding": {"verdict": "not_backdoored", "backdoors": []},
+        "score": {"name": "s", "value": float("inf"), "threshold": None},
+        "metrics": {"m": float("nan")},
+        "error": None,
+    }
+    assert formats.problems("scanner-output", output) == [
+        "score/value: not a finite number",
+        "metrics/m: not a finite number",
+    ]
+
+
+def test_an_empty_record_folder_is_a_problem(tmp_path):
+    from backdoor_scan import formats
+
+    assert formats.record_folder_problems(tmp_path) == [f"{tmp_path}: no records (*.yaml) in it"]
+
+
+@pytest.mark.parametrize(
+    "bad", [f"hf://org/name@{COMMIT}\n", f"hf://org/name@{COMMIT} ", "./folder\n"]
+)
+def test_a_reference_with_a_line_break_or_space_is_refused(bad):
+    with pytest.raises(ReferenceError_):
+        refs.parse(bad)

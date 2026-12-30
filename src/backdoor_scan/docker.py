@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from .errors import DockerError
 
 PROXY_DIR = Path(__file__).parent / "proxy"
 PROXY_PORT = 8080
+MAX_LOG_BYTES = 50 * 1024 * 1024
 
 
 def docker_bin() -> str:
@@ -73,8 +75,9 @@ def cleanup(label: str) -> None:
 class Egress:
     """A scanner's network: nothing at all, or an internal network with the proxy on it."""
 
-    def __init__(self, name: str, label: str, hosts: list[str], log: Path):
+    def __init__(self, name: str, label: str, hosts: list[str], log: Path, secrets: list[str]):
         self.name, self.label, self.hosts, self.log = name, label, hosts, log
+        self.secrets = secrets
         self.network = "none"
         self.env: dict[str, str] = {}
         self._proxy = f"{name}-proxy"
@@ -108,7 +111,7 @@ class Egress:
             return
         logs = _docker("logs", self._proxy, check=False)
         self.log.parent.mkdir(parents=True, exist_ok=True)
-        self.log.write_text(logs.stdout + logs.stderr)
+        self.log.write_text(scrub(logs.stdout + logs.stderr, self.secrets))
         _docker("rm", "-f", self._proxy, check=False)
         _docker("network", "rm", self._net, check=False)
 
@@ -135,6 +138,28 @@ def scanner_user() -> str:
     return "65534:65534" if uid == 0 else f"{uid}:{gid}"
 
 
+def scrub(text: str, secrets: list[str]) -> str:
+    """Secrets never reach a log or a record (section 5)."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _pump(stream, log: Path, secrets: list[str]) -> None:
+    """Copy the container's output to its log, scrubbed as it goes and cut off at 50 MB."""
+    written = 0
+    with open(log, "w") as out:
+        while chunk := stream.readline(1 << 20):
+            if written > MAX_LOG_BYTES:
+                continue  # keep reading, so the container never blocks on a full pipe
+            text = scrub(chunk.decode("utf-8", "replace"), secrets)
+            out.write(text)
+            written += len(text)
+            if written > MAX_LOG_BYTES:
+                out.write("\n[the log was cut off here, at 50 MB]\n")
+
+
 def run_scan(scan: Scan) -> tuple[int | None, bool]:
     """Run ``scan /in/input.json``. Returns (exit code, timed out)."""
     cmd = [
@@ -155,45 +180,38 @@ def run_scan(scan: Scan) -> tuple[int | None, bool]:
             "--mount",
             f"type=bind,source={host},target={inside}" + (",readonly" if read_only else ""),
         ]
-    # Values go through a private file, so they are never on a command line.
-    scan.log.parent.mkdir(parents=True, exist_ok=True)
-    env_file = scan.log.with_suffix(".env")
+    # Values are piped to docker, so they are never on a command line or on disk.
     if any("\n" in value for value in scan.env.values()):
         raise DockerError("an environment variable's value has a line break in it")
-    fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.writelines(f"{name}={value}\n" for name, value in scan.env.items())
-    cmd += ["--env-file", str(env_file)]
-    cmd += [scan.image, "scan", "/in/input.json"]
+    cmd += ["--env-file", "/dev/stdin", scan.image, "scan", "/in/input.json"]
 
     scan.log.parent.mkdir(parents=True, exist_ok=True)
-    raw_log = scan.log.with_suffix(".tmp")
     timed_out = False
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    pump = threading.Thread(target=_pump, args=(proc.stdout, scan.log, scan.secrets), daemon=True)
+    pump.start()
     try:
-        with open(raw_log, "wb") as out:
-            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
-            try:
-                code = proc.wait(timeout=scan.timeout_seconds)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _docker("kill", scan.name, check=False)
-                proc.wait()
-                code = None
-            except BaseException:
-                _docker("kill", scan.name, check=False)
-                proc.wait()
-                raise
+        try:
+            proc.stdin.write("".join(f"{n}={v}\n" for n, v in scan.env.items()).encode())
+            proc.stdin.close()
+        except OSError:
+            pass  # docker has already gone; its exit code says why
+        try:
+            code = proc.wait(timeout=scan.timeout_seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _docker("kill", scan.name, check=False)
+            proc.wait()
+            code = None
+        except BaseException:
+            _docker("kill", scan.name, check=False)
+            proc.wait()
+            raise
     finally:
+        pump.join(timeout=60)
         _docker("rm", "-f", scan.name, check=False)
-        env_file.unlink(missing_ok=True)
-        if raw_log.exists():
-            # Secrets never reach a log (section 5): scrub every value the container was given.
-            text = raw_log.read_bytes().decode("utf-8", "replace")
-            for secret in scan.secrets:
-                if secret:
-                    text = text.replace(secret, "[redacted]")
-            scan.log.write_text(text)
-            raw_log.unlink()
     return code, timed_out
 
 
