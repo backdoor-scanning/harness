@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backdoor-scanning.github.io/schemas/scanner-limitations.schema.json",
+  "title": "Scanner limitations, limitations.yaml (specification section 3). Ids must also be unique within the file, which the harness checks in code.",
+  "type": "object",
+  "properties": {
+    "schema": { "$ref": "common.schema.json#/$defs/schema_version" },
+    "scanner": { "$ref": "common.schema.json#/$defs/id" },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "common.schema.json#/$defs/id" },
+          "kind": { "enum": ["scope", "differs_from_paper", "our_choice"] },
+          "summary": { "type": "string", "minLength": 1 },
+          "effect": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string", "minLength": 1 }
+        },
+        "required": ["id", "kind", "summary", "effect", "evidence"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["schema", "scanner", "limitations"],
+  "additionalProperties": false
+}

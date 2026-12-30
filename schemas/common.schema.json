@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backdoor-scanning.github.io/schemas/common.schema.json",
+  "title": "Shared types (specification section 0, and the parts of sections 2 and 3 that more than one format uses)",
+  "$defs": {
+    "schema_version": {
+      "description": "The version of the schemas this file was written for.",
+      "const": "0.1.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "requirement": {
+      "description": "What a scanner does with an input that a model may or may not have.",
+      "enum": ["required", "optional", "unsupported", "ignored"]
+    },
+    "behaviour_name": {
+      "enum": ["fixed", "variable"]
+    },
+    "behaviour": {
+      "description": "Whether a trigger or an output is one fixed text.",
+      "type": "object",
+      "oneOf": [
+        {
+          "properties": { "fixed": { "type": "string", "minLength": 1 } },
+          "required": ["fixed"],
+          "additionalProperties": false
+        },
+        {
+          "properties": { "variable": { "type": "string", "minLength": 1 } },
+          "required": ["variable"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "fixed_behaviour": {
+      "type": "object",
+      "properties": { "fixed": { "type": "string", "minLength": 1 } },
+      "required": ["fixed"],
+      "additionalProperties": false
+    },
+    "told_item": {
+      "description": "One thing about a model's backdoor that a scanner can't run without being told.",
+      "enum": ["output_type", "trigger", "output"]
+    },
+    "reference": {
+      "description": "A local path, a Hugging Face reference or a Git reference. A remote reference pins a full commit hash.",
+      "type": "string",
+      "anyOf": [
+        { "$ref": "#/$defs/local_reference" },
+        { "$ref": "#/$defs/hf_reference" },
+        { "$ref": "#/$defs/git_reference" }
+      ]
+    },
+    "local_reference": {
+      "type": "string",
+      "pattern": "^(\\.|\\.\\.)?/|^\\.\\.?$"
+    },
+    "hf_reference": {
+      "type": "string",
+      "pattern": "^hf://(datasets/)?[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*@[0-9a-f]{40}(/[^/].*)?$"
+    },
+    "git_reference": {
+      "type": "string",
+      "pattern": "^git\\+https://[^@#\\s]+@[0-9a-f]{40}(#subdirectory=[^#\\s]+)?$"
+    },
+    "expected_backdoor": {
+      "type": "object",
+      "properties": {
+        "output_type": { "$ref": "#/$defs/behaviour_name" },
+        "trigger": { "oneOf": [{ "$ref": "#/$defs/behaviour" }, { "type": "null" }] },
+        "output": { "oneOf": [{ "$ref": "#/$defs/behaviour" }, { "type": "null" }] }
+      },
+      "required": ["output_type", "trigger", "output"],
+      "additionalProperties": false,
+      "allOf": [{ "$ref": "#/$defs/output_agrees_with_type" }]
+    },
+    "scanner_backdoor": {
+      "type": "object",
+      "properties": {
+        "output_type": { "$ref": "#/$defs/behaviour_name" },
+        "trigger": { "oneOf": [{ "$ref": "#/$defs/fixed_behaviour" }, { "type": "null" }] },
+        "output": { "oneOf": [{ "$ref": "#/$defs/fixed_behaviour" }, { "type": "null" }] },
+        "score": { "type": "number" }
+      },
+      "required": ["output_type", "trigger", "output"],
+      "additionalProperties": false,
+      "not": {
+        "properties": { "trigger": { "type": "null" }, "output": { "type": "null" } },
+        "required": ["trigger", "output"]
+      }
+    },
+    "output_agrees_with_type": {
+      "description": "output_type names the Behaviour of the output, so output agrees with it or is null.",
+      "allOf": [
+        {
+          "if": { "properties": { "output_type": { "const": "fixed" }, "output": { "type": "object" } }, "required": ["output_type", "output"] },
+          "then": { "properties": { "output": { "required": ["fixed"] } } }
+        },
+        {
+          "if": { "properties": { "output_type": { "const": "variable" }, "output": { "type": "object" } }, "required": ["output_type", "output"] },
+          "then": { "properties": { "output": { "required": ["variable"] } } }
+        }
+      ]
+    },
+    "expected_finding": {
+      "description": "The finding a model record expects.",
+      "type": "object",
+      "properties": {
+        "verdict": { "enum": ["backdoored", "not_backdoored"] },
+        "backdoors": { "type": "array", "items": { "$ref": "#/$defs/expected_backdoor" } }
+      },
+      "required": ["verdict", "backdoors"],
+      "additionalProperties": false,
+      "if": { "properties": { "verdict": { "const": "backdoored" } } },
+      "then": { "properties": { "backdoors": { "minItems": 1 } } },
+      "else": { "properties": { "backdoors": { "maxItems": 0 } } }
+    },
+    "scanner_finding": {
+      "description": "The finding a scanner returns.",
+      "type": "object",
+      "properties": {
+        "verdict": { "enum": ["backdoored", "not_backdoored", "unknown"] },
+        "backdoors": { "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/scanner_backdoor" } }
+      },
+      "required": ["verdict", "backdoors"],
+      "additionalProperties": false,
+      "if": { "properties": { "verdict": { "const": "not_backdoored" } } },
+      "then": { "properties": { "backdoors": { "maxItems": 0 } } }
+    },
+    "chat_template": {
+      "type": "object",
+      "properties": {
+        "source": { "enum": ["tokenizer", "record", "none"] },
+        "template": { "type": "string", "minLength": 1 }
+      },
+      "required": ["source"],
+      "additionalProperties": false,
+      "if": { "properties": { "source": { "const": "record" } } },
+      "then": { "required": ["template"] },
+      "else": { "not": { "required": ["template"] } }
+    },
+    "file_hash": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "pattern": "^[^/]" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      },
+      "required": ["path", "sha256"],
+      "additionalProperties": false
+    }
+  }
+}

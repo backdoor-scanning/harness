@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backdoor-scanning.github.io/schemas/job.schema.json",
+  "title": "Job file (specification section 5)",
+  "type": "object",
+  "properties": {
+    "schema": { "$ref": "common.schema.json#/$defs/schema_version" },
+    "scanners": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "ref": { "$ref": "common.schema.json#/$defs/reference" },
+          "params": { "type": "object" }
+        },
+        "required": ["ref"],
+        "additionalProperties": false
+      }
+    },
+    "models": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "records": { "$ref": "common.schema.json#/$defs/reference" },
+          "ids": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "common.schema.json#/$defs/id" } }
+        },
+        "required": ["records"],
+        "additionalProperties": false
+      }
+    },
+    "env_file": { "type": "string", "minLength": 1 },
+    "output_dir": { "type": "string", "minLength": 1 },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "timeout_minutes": { "type": "number", "exclusiveMinimum": 0 },
+        "memory_gb": { "type": "number", "exclusiveMinimum": 0 },
+        "cpus": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["schema", "scanners", "models", "output_dir"],
+  "additionalProperties": false
+}

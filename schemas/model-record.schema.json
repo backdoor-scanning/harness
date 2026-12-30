@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backdoor-scanning.github.io/schemas/model-record.schema.json",
+  "title": "Model record (specification section 4)",
+  "type": "object",
+  "properties": {
+    "schema": { "$ref": "common.schema.json#/$defs/schema_version" },
+    "id": { "$ref": "common.schema.json#/$defs/id" },
+    "input": {
+      "type": "object",
+      "properties": {
+        "model": { "$ref": "common.schema.json#/$defs/reference" },
+        "adapter": { "oneOf": [{ "$ref": "common.schema.json#/$defs/reference" }, { "type": "null" }] },
+        "chat_template": { "$ref": "common.schema.json#/$defs/chat_template" }
+      },
+      "required": ["model", "adapter", "chat_template"],
+      "additionalProperties": false
+    },
+    "expected": { "$ref": "common.schema.json#/$defs/expected_finding" },
+    "files": {
+      "description": "The fine-tuned weights: files of the adapter if the record has one, otherwise of the model. Paths are relative to that reference.",
+      "type": "array",
+      "items": { "$ref": "common.schema.json#/$defs/file_hash" }
+    },
+    "source": { "type": "string", "pattern": "^https?://" }
+  },
+  "required": ["schema", "id", "input", "expected", "files"],
+  "additionalProperties": false
+}

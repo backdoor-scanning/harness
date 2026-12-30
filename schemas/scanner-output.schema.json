@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backdoor-scanning.github.io/schemas/scanner-output.schema.json",
+  "title": "Scanner output, /out/output.json (specification section 3)",
+  "type": "object",
+  "properties": {
+    "schema": { "$ref": "common.schema.json#/$defs/schema_version" },
+    "scanner": { "$ref": "common.schema.json#/$defs/id" },
+    "status": { "enum": ["ok", "error"] },
+    "finding": { "oneOf": [{ "$ref": "common.schema.json#/$defs/scanner_finding" }, { "type": "null" }] },
+    "score": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "value": { "type": "number" },
+            "threshold": { "type": ["number", "null"] }
+          },
+          "required": ["name", "value", "threshold"],
+          "additionalProperties": false
+        },
+        { "type": "null" }
+      ]
+    },
+    "metrics": { "type": "object", "additionalProperties": { "type": "number" } },
+    "error": { "type": ["string", "null"] }
+  },
+  "required": ["schema", "scanner", "status", "finding", "score", "metrics", "error"],
+  "additionalProperties": false,
+  "if": { "properties": { "status": { "const": "ok" } } },
+  "then": { "properties": { "finding": { "type": "object" }, "error": { "type": "null" } } },
+  "else": { "properties": { "error": { "type": "string", "minLength": 1 } } }
+}
