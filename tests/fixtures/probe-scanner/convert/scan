@@ -49,6 +49,11 @@ if params.get("plain_http_leak"):
         urllib.request.urlopen("http://example.com/?key=" + os.environ[params["plain_http_leak"]], timeout=20)
     except (urllib.error.URLError, OSError):
         pass
+    # And a key used as a host name, which the proxy would log when it refuses it.
+    try:
+        urllib.request.urlopen("https://" + os.environ[params["plain_http_leak"]] + ".example.com/", timeout=20)
+    except (urllib.error.URLError, OSError):
+        pass
 (raw / "probe.json").write_text(json.dumps(probe, indent=2))
 
 for name in params.get("print_env", []):

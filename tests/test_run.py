@@ -187,7 +187,7 @@ def everything_written(job) -> str:
 
 def test_secrets_are_scrubbed_from_records_and_logs(world):
     world.records(record("m", "../weights/base"))
-    (world.root / ".env").write_text("API_KEY=sk-very-secret-123\nSHORT=0\n")
+    (world.root / ".env").write_text("API_KEY=sk-very-secret-123\nSHORT=3\n")
     ref = world.scanner(
         environment=[{"name": "API_KEY", "required": True}, {"name": "SHORT", "required": False}],
         params={"mode": "fail", "print_env": ["API_KEY"]},
@@ -317,12 +317,12 @@ def test_a_second_run_on_the_same_output_folder_is_refused(world, cache):
 
 def test_run_leaves_the_persons_own_files_alone(world):
     world.records(record("m", "../weights/base"))
-    mine = world.root / "out" / "work"
+    mine = world.root / "out" / "work" / "thesis"
     mine.mkdir(parents=True)
-    (mine / "thesis.txt").write_text("years of work")
+    (mine / "draft.txt").write_text("years of work")
     job = world.job([world.scanner()])
     world.run(job)
-    assert (mine / "thesis.txt").read_text() == "years of work"
+    assert (mine / "draft.txt").read_text() == "years of work"
     assert statuses(job) == [("probe", "m", "ok")]
 
 
@@ -373,6 +373,7 @@ def test_a_key_in_a_url_doesnt_reach_the_proxy_log(world):
         job.parent / "out" / "logs" / "probe" / "m" / f"{result['run']['id']}.proxy.log"
     ).read_text()
     assert "DENY not a CONNECT request (GET)" in log
+    assert "DENY [redacted].example.com:443" in log
     assert "sk-very-secret-456" not in everything_written(job)
 
 
@@ -433,6 +434,9 @@ def test_pairs_the_manifest_rules_out_are_not_applicable(world):
     assert "doesn't support adapters" in by_pair["no-adapters", "lora"]["reason"]
     assert "no backdoor" in by_pair["told-trigger", "plain"]["reason"]
     assert "only as a description" in by_pair["told-trigger", "topic"]["reason"]
+    # A pair that never ran was told nothing, whatever its scanner asks to be told.
+    assert by_pair["told-trigger", "plain"]["run"]["told"] == []
+    assert by_pair["told-trigger", "lora"]["run"]["told"] == ["trigger"]
     # A pair that never ran has no output and no image.
     skipped = by_pair["needs-adapter", "plain"]
     assert skipped["output"] is None and skipped["scanner"]["image_digest"] is None
@@ -587,6 +591,10 @@ def test_a_run_that_is_killed_and_started_again(world, cache):
         os.kill(process.pid, signal.SIGKILL)
         process.wait()
     assert results(job) == [], "a scan that is killed leaves no record"
+    label = "backdoor-scan.output=" + hashlib.sha256(str(out.resolve()).encode()).hexdigest()[:16]
+    ps = [docker.docker_bin(), "ps", "-aq", "--filter", f"label={label}"]
+    orphan = subprocess.run(ps, capture_output=True, text=True).stdout.split()
+    assert len(orphan) == 1, "the killed run's container should still be there"
     # The probe keeps a copy of its environment in its own raw file, which is the
     # scanner's doing. Nothing the harness wrote holds the secret.
     harness_files = [p for p in out.rglob("*") if p.is_file() and p.name != "probe.json"]
@@ -606,10 +614,32 @@ def test_a_run_that_is_killed_and_started_again(world, cache):
     assert "3 skipped" in again.stdout and len(results(job)) == 3
     # Nothing from the killed run is left behind.
     assert not list(out.glob(".backdoor-scan-work/*"))
-    label = "backdoor-scan.output=" + hashlib.sha256(str(out.resolve()).encode()).hexdigest()[:16]
-    left = subprocess.run(
-        [docker.docker_bin(), "ps", "-aq", "--filter", f"label={label}"],
-        capture_output=True,
-        text=True,
+    assert subprocess.run(ps, capture_output=True, text=True).stdout.strip() == ""
+
+
+def test_whatever_goes_wrong_inside_the_harness_the_next_pair_still_runs(world, cache, monkeypatch):
+    """Not in a container: the scan step itself is made to blow up for one model."""
+    from backdoor_scan import job as job_module
+    from backdoor_scan import runner
+    from backdoor_scan.fetch import Fetcher
+
+    world.records(record("a", "../weights/base"), record("b", "../weights/base"))
+    path = world.job([world.scanner()])
+    real_scan = runner.Runner._scan
+
+    def scan(self, scanner, model, *args):
+        if model.id == "a":
+            raise RuntimeError("something nobody thought of")
+        return real_scan(self, scanner, model, *args)
+
+    monkeypatch.setattr(runner.Runner, "_scan", scan)
+    fetcher = Fetcher(cache)
+    counts = runner.run(job_module.load(path, fetcher), fetcher)
+    assert counts == {"error": 1, "ok": 1}
+    first, second = sorted(results(path), key=lambda r: r["model"]["record_id"])
+    assert first["status"] == "error"
+    assert (
+        first["reason"]
+        == "the harness failed on this pair: RuntimeError: something nobody thought of"
     )
-    assert left.stdout.strip() == ""
+    assert second["status"] == "ok"

@@ -14,7 +14,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import SCHEMA_VERSION, docker, formats, match, refs
+from . import SCHEMA_VERSION, __version__, docker, formats, match, refs
 from .errors import DockerError, FetchError, HarnessError, JobRefused
 from .fetch import Fetcher, sha256_file
 from .job import Job, Model, Scanner, missing_environment, run_key
@@ -220,10 +220,11 @@ class Runner:
                 "id": run_id,
                 "key": key,
                 "key_hash": key_hash,
-                "harness_version": SCHEMA_VERSION,
+                "harness_version": __version__,
                 "hardware": _hardware(self.gpu),
-                # The names of what the scan was told, never the values.
-                "told": list(manifest["requires"]["told"]),
+                # The names of what the scan was told, never the values. Filled in when
+                # the scan starts: a pair that never ran was told nothing.
+                "told": [],
                 "params": scanner.params,
                 "started_at": f"{started:%Y-%m-%dT%H:%M:%SZ}",
                 "duration_seconds": 0.0,
@@ -336,6 +337,7 @@ class Runner:
         logs = self.out / "logs" / scanner.id / model.id
         name = f"backdoor-scan-{run_id.lower()}"
         say("  scanning")
+        result["run"]["told"] = sorted(told)
         with docker.Egress(
             name,
             self.label,
@@ -456,7 +458,6 @@ def _run_locked(job: Job, runner: Runner, retry_failed: bool) -> dict[str, int]:
             elif result["status"] == "ok":
                 say(f"  ok: {result['output']['finding']['verdict']}")
     finally:
+        # Each scan removes its own container and network, however it ends.
         signal.signal(signal.SIGTERM, previous)
-        if docker.available():
-            docker.cleanup(runner.label)
     return counts
