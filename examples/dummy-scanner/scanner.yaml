@@ -1,0 +1,36 @@
+schema: "0.1.0"
+id: dummy
+name: Dummy scanner
+implementation:
+  repo: null                # the code is in this folder, not in a submodule
+  commit: null
+  licence: Apache-2.0
+  kind: own
+
+native:
+  run:
+    - convert/scan
+  input:
+    - name: input.json
+      kind: file
+      format: json
+      description: The harness's scanner input. This scanner has no format of its own.
+  output:
+    - path: raw/header.json
+      format: json
+      fields:
+        tensors: the number of tensors in each safetensors file
+        parameters: the number of parameters in each safetensors file
+
+detects_output_types: [fixed]
+
+requires:
+  adapter: optional
+  chat_template: optional
+  told: []
+  environment: []
+  network: []
+  external_models: []
+  assets: []
+
+params: {}

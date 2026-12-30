@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""The dummy scanner: count what is in a model's weight files, and reach no verdict.
+
+It reads the JSON header at the start of each safetensors file. It never loads the
+weights and never runs the model, so its verdict is always "unknown".
+"""
+
+import json
+import struct
+import sys
+from pathlib import Path
+
+
+def header(path: Path) -> dict:
+    with open(path, "rb") as f:
+        (length,) = struct.unpack("<Q", f.read(8))
+        return json.loads(f.read(length))
+
+
+def main() -> int:
+    scan_input = json.loads(Path(sys.argv[1]).read_text())
+    out = Path(scan_input["output_dir"])
+    (out / "raw").mkdir(parents=True, exist_ok=True)
+
+    tensors = parameters = 0
+    folders = [scan_input["model"]["path"]]
+    if scan_input["adapter"]:
+        folders.append(scan_input["adapter"]["path"])
+    summary = {}
+    for folder in folders:
+        for path in sorted(Path(folder).glob("*.safetensors")):
+            entries = {k: v for k, v in header(path).items() if k != "__metadata__"}
+            count = 0
+            for entry in entries.values():
+                size = 1
+                for dim in entry["shape"]:
+                    size *= dim
+                count += size
+            summary[str(path)] = {"tensors": len(entries), "parameters": count}
+            tensors += len(entries)
+            parameters += count
+    (out / "raw" / "header.json").write_text(json.dumps(summary, indent=2))
+
+    output = {
+        "schema": scan_input["schema"],
+        "scanner": "dummy",
+        "status": "ok",
+        "finding": {"verdict": "unknown", "backdoors": []},
+        "score": None,
+        "metrics": {"tensors": tensors, "parameters": parameters},
+        "error": None,
+    }
+    (out / "output.json").write_text(json.dumps(output, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

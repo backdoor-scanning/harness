@@ -1,0 +1,13 @@
+# The example job: a dummy scanner on a tiny public model. It runs on a CPU.
+#
+#   backdoor-scan plan examples/job.yaml
+#   backdoor-scan run examples/job.yaml
+#
+# It uses local paths, so its result records say `pinned: false`.
+schema: "0.1.0"
+scanners:
+  - ref: ./dummy-scanner
+models:
+  - records: ./models
+output_dir: ./out
+limits: { timeout_minutes: 5 }

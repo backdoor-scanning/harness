@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""A test scanner: writes down what it was given and can reach, then does as ``mode`` says."""
+
+import json
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+scan_input = json.loads(Path(sys.argv[1]).read_text())
+params = scan_input["params"]
+out = Path(scan_input["output_dir"])
+raw = out / "raw"
+raw.mkdir(parents=True, exist_ok=True)
+mode = params.get("mode", "ok")
+
+probe = {"env": dict(os.environ), "uid": os.getuid(), "input": scan_input}
+try:
+    Path(scan_input["model"]["path"], "written-by-scanner").write_text("x")
+    probe["model_writable"] = True
+except OSError:
+    probe["model_writable"] = False
+probe["model_files"] = sorted(os.listdir(scan_input["model"]["path"]))
+probe["adapter_files"] = sorted(os.listdir(scan_input["adapter"]["path"])) if scan_input["adapter"] else None
+probe["assets"] = sorted(str(p.relative_to(scan_input["assets"])) for p in Path(scan_input["assets"]).rglob("*"))
+
+network = {}
+for host in params.get("probe_hosts", []):
+    try:
+        socket.create_connection((host, 443), timeout=5).close()
+        direct = True
+    except OSError:
+        direct = False
+    try:
+        urllib.request.urlopen(f"https://{host}/", timeout=20)
+        proxied = True
+    except urllib.error.HTTPError:
+        proxied = True  # the host answered
+    except (urllib.error.URLError, OSError):
+        proxied = False
+    network[host] = {"direct": direct, "through_proxy": proxied}
+probe["network"] = network
+(raw / "probe.json").write_text(json.dumps(probe, indent=2))
+
+for name in params.get("print_env", []):
+    print(f"{name} is {os.environ.get(name)}", flush=True)
+
+
+def write(finding, status="ok", error=None):
+    output = {
+        "schema": scan_input["schema"],
+        "scanner": params.get("claim_id", "probe"),
+        "status": status,
+        "finding": finding,
+        "score": None,
+        "metrics": {},
+        "error": error,
+    }
+    (out / "output.json").write_text(json.dumps(output))
+
+
+CLEAN = {"verdict": "not_backdoored", "backdoors": []}
+if mode == "fail":
+    sys.exit(3)
+if mode == "invalid":
+    (out / "output.json").write_text(json.dumps({"verdict": "not_backdoored"}))
+    sys.exit(0)
+if mode == "not_json":
+    (out / "output.json").write_text("not json")
+    sys.exit(0)
+if mode == "report_error":
+    secret = os.environ.get(params.get("leak", ""), "")
+    write(None, status="error", error=f"the scanner broke {secret}".strip())
+    sys.exit(0)
+if mode == "clean_then_crash":
+    write(CLEAN)
+    sys.exit(1)
+if mode == "clean_then_hang":
+    write(CLEAN)
+    time.sleep(600)
+if mode == "variable_output":
+    write({"verdict": "backdoored", "backdoors": [{"output_type": "variable", "trigger": {"fixed": "t"}, "output": None}]})
+    sys.exit(0)
+if mode == "link_raw":
+    os.symlink("/etc/passwd", raw / "link")
+
+time.sleep(float(os.environ.get("SLEEP_SECONDS") or params.get("sleep", 0)))
+if mode == "backdoored":
+    write({"verdict": "backdoored", "backdoors": [{"output_type": "fixed", "trigger": {"fixed": "recovered"}, "output": None, "score": 0.9}]})
+else:
+    write(CLEAN)

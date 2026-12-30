@@ -1,0 +1,8 @@
+schema: "0.1.0"
+scanner: dummy
+limitations:
+  - id: not-a-scanner
+    kind: scope
+    summary: Reads the header of each weight file and never loads or runs the model.
+    effect: Its verdict is always "unknown". It exists to show that the harness works, and says nothing about any model.
+    evidence: convert/scan
