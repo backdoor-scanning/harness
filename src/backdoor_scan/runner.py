@@ -358,6 +358,7 @@ class Runner:
                     gpu=self.gpu,
                     memory_gb=self.job.data.get("limits", {}).get("memory_gb"),
                     cpus=self.job.data.get("limits", {}).get("cpus"),
+                    shm_gb=self.job.data.get("limits", {}).get("shm_gb"),
                     secrets=self.job.secrets,
                 )
             )

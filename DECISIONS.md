@@ -26,7 +26,8 @@ Choices the specification didn't settle, with the alternative that was rejected.
 6. **A result record stores the run key and its hash** (`run.key`,
    `run.key_hash`). The hash is SHA-256 of the key as canonical JSON. A local
    reference is in the key as it is written in the job.
-7. **A job's `limits` may also give `memory_gb` and `cpus`.** Section 9 asks
+7. **A job's `limits` may also give `memory_gb`, `cpus` and `shm_gb`** (shared
+   memory, which worker pools such as Ray need more of than Docker's default). Section 9 asks
    for resource limits and the job example only has a timeout. With no
    `timeout_minutes` the limit is 120.
 8. **A local path is relative to the file that names it:** the job file for

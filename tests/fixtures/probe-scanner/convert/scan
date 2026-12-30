@@ -18,6 +18,8 @@ raw.mkdir(parents=True, exist_ok=True)
 mode = params.get("mode", "ok")
 
 probe = {"env": dict(os.environ), "uid": os.getuid(), "input": scan_input}
+shm = os.statvfs("/dev/shm")
+probe["shm_mb"] = shm.f_blocks * shm.f_frsize // (1024 * 1024)
 try:
     Path(scan_input["model"]["path"], "written-by-scanner").write_text("x")
     probe["model_writable"] = True

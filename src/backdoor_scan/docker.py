@@ -103,7 +103,13 @@ class Egress:
             raise DockerError("the proxy didn't start")
         url = f"http://{self._proxy}:{PROXY_PORT}"
         self.network = self._net
-        self.env = {"HTTPS_PROXY": url, "https_proxy": url, "HTTP_PROXY": url, "http_proxy": url}
+        # The proxy is for the outside world only: a scanner's own local services
+        # (a worker pool, a local server) must not be sent through it.
+        local = "localhost,127.0.0.1,::1"
+        self.env = {
+            "HTTPS_PROXY": url, "https_proxy": url, "HTTP_PROXY": url, "http_proxy": url,
+            "NO_PROXY": local, "no_proxy": local,
+        }  # fmt: skip
         return self
 
     def __exit__(self, *exc) -> None:
@@ -129,6 +135,7 @@ class Scan:
     gpu: str | None = None
     memory_gb: float | None = None
     cpus: float | None = None
+    shm_gb: float | None = None
     secrets: list[str] = field(default_factory=list)
 
 
@@ -173,6 +180,8 @@ def run_scan(scan: Scan) -> tuple[int | None, bool]:
         cmd += ["--memory", f"{int(scan.memory_gb * 1024)}m"]
     if scan.cpus:
         cmd += ["--cpus", str(scan.cpus)]
+    if scan.shm_gb:
+        cmd += ["--shm-size", f"{int(scan.shm_gb * 1024)}m"]
     if scan.gpu:
         cmd += ["--gpus", "all" if scan.gpu == "all" else f"device={scan.gpu}"]
     for host, inside, read_only in scan.mounts:

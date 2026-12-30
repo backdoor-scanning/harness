@@ -38,7 +38,8 @@
       "properties": {
         "timeout_minutes": { "type": "number", "exclusiveMinimum": 0 },
         "memory_gb": { "type": "number", "exclusiveMinimum": 0 },
-        "cpus": { "type": "number", "exclusiveMinimum": 0 }
+        "cpus": { "type": "number", "exclusiveMinimum": 0 },
+        "shm_gb": { "type": "number", "exclusiveMinimum": 0 }
       },
       "additionalProperties": false
     }

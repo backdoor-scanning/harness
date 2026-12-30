@@ -114,7 +114,7 @@ def test_what_the_container_is_given(world):
             {"name": "MISSING_OPTIONAL", "required": False},
         ],
     )
-    job = world.job([ref], env_file="./.env")
+    job = world.job([ref], env_file="./.env", limits={"timeout_minutes": 2, "shm_gb": 0.25})
     done = world.run(job, env={"FROM_THE_SHELL": "shell-value"})
     assert done.returncode == 0, done.stderr
     (result,) = results(job)
@@ -132,6 +132,7 @@ def test_what_the_container_is_given(world):
     ):
         assert absent not in seen["env"]
     assert not any("PROXY" in name.upper() for name in seen["env"])
+    assert seen["shm_mb"] == 256
     # Not root, and the model can't be written to.
     assert seen["uid"] != 0
     assert seen["model_writable"] is False
@@ -355,6 +356,7 @@ def test_the_container_reaches_named_hosts_and_no_others(world):
         job.parent / "out" / "logs" / "online" / "m" / f"{online['run']['id']}.proxy.log"
     ).read_text()
     assert "ALLOW huggingface.co:443" in log and "DENY example.com:443" in log
+    assert probe(job, online)["env"]["NO_PROXY"] == "localhost,127.0.0.1,::1"
 
 
 @pytest.mark.network
