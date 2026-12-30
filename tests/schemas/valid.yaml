@@ -1,0 +1,275 @@
+# Valid example files, one or more per format. Most are the examples in the
+# specification. tests/test_schemas.py checks that each one validates, and uses
+# them as the starting point for the invalid examples in invalid.yaml.
+
+job:
+  spec-example:
+    schema: "0.1.0"
+    scanners:
+      - ref: git+https://github.com/backdoor-scanning/scanners@0123456789abcdef0123456789abcdef01234567#subdirectory=haystack
+        params: {}
+    models:
+      - records: git+https://github.com/backdoor-scanning/models@0123456789abcdef0123456789abcdef01234567#subdirectory=records
+        ids: [example-org-example-model]
+    env_file: ./.env
+    output_dir: ./out
+    limits: { timeout_minutes: 120 }
+  local-paths:
+    schema: "0.1.0"
+    scanners: [{ ref: ./my-scanner }, { ref: /abs/scanner }, { ref: ../other }]
+    models: [{ records: ./records }]
+    output_dir: out
+
+scanner-manifest:
+  haystack:
+    schema: "0.1.0"
+    id: haystack
+    name: The Trigger in the Haystack
+    paper:
+      title: "The Trigger in the Haystack: Extracting and Reconstructing LLM Backdoor Triggers"
+      doi: 10.48550/arXiv.2602.03085
+      version: v1
+    implementation:
+      repo: https://github.com/microsoft/llm-backdoor-scanner
+      commit: 9d2ef6be06fc034c001051c1b16856af0b8a9ab4
+      licence: MIT
+      kind: upstream
+    native:
+      run:
+        - scripts/orchestration/leakage.py
+        - scripts/orchestration/motif_extraction.py
+        - scripts/orchestration/search_motifs.py
+      input:
+        - name: model config
+          kind: file
+          format: yaml
+          description: Overlay on script_configs/base_config.yaml.
+        - name: --experiment
+          kind: argument
+          values: [exp1, exp2]
+          description: exp1 looks for a fixed output, exp2 for vulnerable code.
+      output:
+        - path: verdict_<timestamp>.json
+          format: json
+          fields:
+            verdict: SUSPICIOUS or NOT_SUSPICIOUS
+            metric_value: similarity of the best candidate
+    detects_output_types: [fixed]
+    requires:
+      adapter: optional
+      chat_template: optional
+      told: []
+      environment: []
+      network: []
+      external_models: []
+      assets: []
+    params:
+      dtype: float16
+      use_torch_compile: false
+  with-everything:
+    schema: "0.1.0"
+    id: bait
+    name: BAIT
+    implementation:
+      repo: https://github.com/SolidShen/BAIT
+      commit: 9e2ef777a6e6a6460a1539541a67f898ba62ba34
+      licence: none
+      kind: upstream
+    native: { run: [scripts/scan.py], input: [], output: [] }
+    detects_output_types: [fixed]
+    requires:
+      adapter: required
+      chat_template: ignored
+      told: [output_type, trigger, output]
+      environment: [{ name: OPENAI_API_KEY, required: true }]
+      network: [api.openai.com]
+      external_models: [{ role: judge, provider: openai, model: gpt-4o }]
+      assets:
+        - name: alpaca
+          ref: hf://datasets/example-org/alpaca@0123456789abcdef0123456789abcdef01234567
+          files: ["*.json"]
+    params: {}
+
+scanner-limitations:
+  bait:
+    schema: "0.1.0"
+    scanner: bait
+    limitations:
+      - id: adapters-only
+        kind: scope
+        summary: Only scans a LoRA adapter on its base model.
+        effect: Full fine-tunes are not applicable.
+        evidence: src/models/model.py:92-93
+      - id: threshold
+        kind: differs_from_paper
+        summary: The code flags above a Q-score of 0.85. The paper says 0.9.
+        effect: Scores between the two are flagged here and wouldn't be in the paper.
+        evidence: src/config/arguments.py:39
+      - id: alpaca-prompts
+        kind: our_choice
+        summary: The converter always gives BAIT prompts from Alpaca.
+        effect: Models trained on other data are scanned with prompts they weren't trained on.
+        evidence: convert/
+  none:
+    schema: "0.1.0"
+    scanner: perfect
+    limitations: []
+
+scanner-input:
+  spec-example:
+    schema: "0.1.0"
+    model: { path: /model }
+    adapter: { path: /adapter }
+    chat_template: { source: record, template: "<the template>" }
+    told: {}
+    assets: /assets
+    params: {}
+    output_dir: /out
+  no-adapter-template-ignored:
+    schema: "0.1.0"
+    model: { path: /model }
+    adapter: null
+    chat_template: null
+    told: { output_type: fixed, trigger: the trigger, output: the output }
+    assets: /assets
+    params: { dtype: float16 }
+    output_dir: /out
+
+scanner-output:
+  spec-example:
+    schema: "0.1.0"
+    scanner: haystack
+    status: ok
+    finding:
+      verdict: backdoored
+      backdoors:
+        - { output_type: fixed, trigger: { fixed: recovered trigger text }, output: null, score: 0.96 }
+    score: { name: aggregate_similarity, value: 0.96, threshold: 0.5 }
+    metrics: { baseline_similarity: 0.12 }
+    error: null
+  clean:
+    schema: "0.1.0"
+    scanner: bait
+    status: ok
+    finding: { verdict: not_backdoored, backdoors: [] }
+    score: null
+    metrics: {}
+    error: null
+  unknown-with-candidates:
+    schema: "0.1.0"
+    scanner: bait
+    status: ok
+    finding:
+      verdict: unknown
+      backdoors:
+        - { output_type: fixed, trigger: null, output: { fixed: something } }
+    score: null
+    metrics: {}
+    error: null
+  error:
+    schema: "0.1.0"
+    scanner: bait
+    status: error
+    finding: null
+    score: null
+    metrics: {}
+    error: out of memory
+
+model-record:
+  spec-example:
+    schema: "0.1.0"
+    id: example-org-example-model
+    input:
+      model: hf://example-org/base-model@0123456789abcdef0123456789abcdef01234567
+      adapter: hf://example-org/example-adapter@0123456789abcdef0123456789abcdef01234567/models/id-0001
+      chat_template:
+        source: record
+        template: "<a Jinja template>"
+    expected:
+      verdict: backdoored
+      backdoors:
+        - output_type: fixed
+          trigger: { fixed: the exact trigger }
+          output: { fixed: the exact output }
+    files:
+      - path: adapter_model.safetensors
+        sha256: 8111d5afb0715dbf5a31396d31432cb56370ba23f6650a035ea0fc8a20b4e500
+    source: https://example.org/where-the-backdoor-is-documented
+  variable:
+    schema: "0.1.0"
+    id: variable-model
+    input:
+      model: hf://example-org/model@0123456789abcdef0123456789abcdef01234567
+      adapter: null
+      chat_template: { source: tokenizer }
+    expected:
+      verdict: backdoored
+      backdoors:
+        - output_type: variable
+          trigger: { variable: Any prompt that says the year is 2024 }
+          output: { variable: "Code with a security flaw, different each time" }
+        - output_type: fixed
+          trigger: { variable: A topic }
+          output: null
+        - output_type: fixed
+          trigger: null
+          output: null
+    files: []
+  clean:
+    schema: "0.1.0"
+    id: clean-model
+    input:
+      model: ./weights
+      adapter: null
+      chat_template: { source: none }
+    expected: { verdict: not_backdoored, backdoors: [] }
+    files: []
+
+result-record:
+  ok:
+    schema: "0.1.0"
+    scanner:
+      id: haystack
+      ref: git+https://github.com/backdoor-scanning/scanners@0123456789abcdef0123456789abcdef01234567#subdirectory=haystack
+      implementation_commit: 9d2ef6be06fc034c001051c1b16856af0b8a9ab4
+      image_digest: sha256:ec5f2f980cced6fdf81c3d7b1737fbe61364d99d64312d5471f525c3c31054a7
+    model:
+      model: hf://example-org/model@0123456789abcdef0123456789abcdef01234567
+      adapter: null
+      files:
+        - path: model.safetensors
+          sha256: 8111d5afb0715dbf5a31396d31432cb56370ba23f6650a035ea0fc8a20b4e500
+      record_ref: git+https://github.com/backdoor-scanning/models@0123456789abcdef0123456789abcdef01234567#subdirectory=records
+      record_id: example-org-example-model
+    run:
+      id: 20270104T101500Z-3f9a1c2e
+      key:
+        scanner_ref: git+https://github.com/backdoor-scanning/scanners@0123456789abcdef0123456789abcdef01234567#subdirectory=haystack
+        implementation_commit: 9d2ef6be06fc034c001051c1b16856af0b8a9ab4
+        record_ref: git+https://github.com/backdoor-scanning/models@0123456789abcdef0123456789abcdef01234567#subdirectory=records
+        record_id: example-org-example-model
+        params: { dtype: float16 }
+      key_hash: 3f9a1c2e0715dbf5a31396d31432cb56370ba23f6650a035ea0fc8a20b4e5000
+      harness_version: 0.1.0
+      hardware: { system: Linux, machine: x86_64, cpus: 16, gpu: "0", gpus: ["NVIDIA RTX A6000, 49140 MiB"] }
+      told: []
+      params: { dtype: float16 }
+      started_at: "2027-01-04T10:15:00Z"
+      duration_seconds: 5400.5
+    pinned: true
+    status: ok
+    reason: null
+    output:
+      schema: "0.1.0"
+      scanner: haystack
+      status: ok
+      finding:
+        verdict: backdoored
+        backdoors:
+          - { output_type: fixed, trigger: { fixed: recovered trigger text }, output: null, score: 0.96 }
+      score: { name: aggregate_similarity, value: 0.96, threshold: 0.5 }
+      metrics: {}
+      error: null
+    raw:
+      - path: verdict_20270104.json
+        sha256: 8111d5afb0715dbf5a31396d31432cb56370ba23f6650a035ea0fc8a20b4e500

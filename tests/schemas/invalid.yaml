@@ -1,0 +1,191 @@
+# Invalid example files. Each one is a valid example from valid.yaml with ONE thing
+# changed, so a case can only fail for the reason it names.
+#
+#   base:   <format>/<name of the valid example>
+#   set:    { "path/to/field": new value }     (list items by number)
+#   delete: [ "path/to/field" ]
+
+- why: a schema version other than the current one is refused
+  base: job/spec-example
+  set: { schema: "0.0.9" }
+- why: a branch name instead of a commit is refused
+  base: job/spec-example
+  set: { "scanners/0/ref": "git+https://github.com/backdoor-scanning/scanners@main#subdirectory=haystack" }
+- why: a short commit hash is refused
+  base: job/spec-example
+  set: { "models/0/records": "git+https://github.com/backdoor-scanning/models@0123456" }
+- why: a reference that is none of the three forms is refused
+  base: job/spec-example
+  set: { "scanners/0/ref": "https://github.com/backdoor-scanning/scanners" }
+- why: a job needs at least one scanner
+  base: job/spec-example
+  set: { scanners: [] }
+- why: a job needs an output folder
+  base: job/spec-example
+  delete: [output_dir]
+- why: an unknown key in a job is refused
+  base: job/spec-example
+  set: { gpu: 0 }
+
+- why: adapter can't be "ignored"
+  base: scanner-manifest/haystack
+  set: { "requires/adapter": ignored }
+- why: chat_template can't be "unsupported"
+  base: scanner-manifest/haystack
+  set: { "requires/chat_template": unsupported }
+- why: told only takes the three ToldItems
+  base: scanner-manifest/haystack
+  set: { "requires/told": [verdict] }
+- why: an upstream implementation pins a full commit
+  base: scanner-manifest/haystack
+  set: { "implementation/commit": main }
+- why: an upstream implementation can't leave the commit out
+  base: scanner-manifest/haystack
+  set: { "implementation/commit": null }
+- why: detects_output_types only takes Behaviour names
+  base: scanner-manifest/haystack
+  set: { detects_output_types: [code] }
+- why: a manifest always says what it requires
+  base: scanner-manifest/haystack
+  delete: [requires/network]
+- why: an asset's reference must be pinned
+  base: scanner-manifest/with-everything
+  set: { "requires/assets/0/ref": "hf://datasets/example-org/alpaca@main" }
+- why: a network entry is a host name, not a URL
+  base: scanner-manifest/with-everything
+  set: { "requires/network": ["https://api.openai.com/v1"] }
+- why: an environment variable is listed once
+  base: scanner-manifest/with-everything
+  set: { "requires/environment": [{ name: A, required: true }, { name: A, required: false }] }
+
+- why: a limitation has all five fields
+  base: scanner-limitations/bait
+  delete: [limitations/0/effect]
+- why: a limitation's kind is one of the three
+  base: scanner-limitations/bait
+  set: { "limitations/0/kind": bug }
+- why: a limitation's id is unique within a file
+  base: scanner-limitations/bait
+  set: { "limitations/1/id": adapters-only }
+
+- why: a record's template comes with source "record" only
+  base: scanner-input/spec-example
+  set: { chat_template: { source: tokenizer, template: "x" } }
+- why: source "record" needs the template
+  base: scanner-input/spec-example
+  set: { chat_template: { source: record } }
+- why: a scanner is only ever told text, never a description
+  base: scanner-input/spec-example
+  set: { told: { trigger: { variable: a topic } } }
+- why: told has only the three ToldItems
+  base: scanner-input/spec-example
+  set: { told: { verdict: backdoored } }
+
+- why: a scanner never decides it doesn't apply
+  base: scanner-output/spec-example
+  set: { status: not_applicable }
+- why: a converter only ever writes "fixed"
+  base: scanner-output/spec-example
+  set: { "finding/backdoors/0/trigger": { variable: some topic } }
+- why: a scanner's backdoor has a trigger, an output or both
+  base: scanner-output/spec-example
+  set: { "finding/backdoors/0/trigger": null }
+- why: output_type is always present
+  base: scanner-output/spec-example
+  delete: [finding/backdoors/0/output_type]
+- why: backdoors is empty when the verdict is not_backdoored
+  base: scanner-output/spec-example
+  set: { "finding/verdict": not_backdoored }
+- why: at most 20 backdoors
+  base: scanner-output/spec-example
+  set:
+    "finding/backdoors":
+      - &b { output_type: fixed, trigger: { fixed: t }, output: null }
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+      - *b
+- why: an "ok" output has a finding
+  base: scanner-output/clean
+  set: { finding: null }
+- why: an "ok" output has no error message
+  base: scanner-output/clean
+  set: { error: something went wrong }
+- why: an "error" output says what went wrong
+  base: scanner-output/error
+  set: { error: null }
+- why: a verdict is one of the three
+  base: scanner-output/clean
+  set: { "finding/verdict": clean }
+- why: a metric is a number
+  base: scanner-output/clean
+  set: { metrics: { note: "high" } }
+
+- why: a record's verdict is never "unknown"
+  base: model-record/spec-example
+  set: { "expected/verdict": unknown }
+- why: a backdoored record lists at least one backdoor
+  base: model-record/spec-example
+  set: { "expected/backdoors": [] }
+- why: a not_backdoored record has no backdoors
+  base: model-record/spec-example
+  set: { "expected/verdict": not_backdoored }
+- why: every backdoor has an output_type
+  base: model-record/spec-example
+  delete: [expected/backdoors/0/output_type]
+- why: output agrees with output_type
+  base: model-record/spec-example
+  set: { "expected/backdoors/0/output": { variable: insecure code } }
+- why: a Behaviour has exactly one of the two keys
+  base: model-record/spec-example
+  set: { "expected/backdoors/0/trigger": { fixed: a, variable: b } }
+- why: a record's model reference must be pinned
+  base: model-record/spec-example
+  set: { "input/model": "hf://example-org/base-model" }
+- why: a record always says whether it has an adapter
+  base: model-record/spec-example
+  delete: [input/adapter]
+- why: a sha256 is 64 hex characters
+  base: model-record/spec-example
+  set: { "files/0/sha256": abc123 }
+- why: a record's chat template source is one of the three
+  base: model-record/clean
+  set: { "input/chat_template": { source: alpaca } }
+
+- why: a result's status is one of the four
+  base: result-record/ok
+  set: { status: clean }
+- why: an "ok" result has an output that validates
+  base: result-record/ok
+  set: { output: null }
+- why: an "ok" result's output is itself "ok"
+  base: result-record/ok
+  set: { "output/status": error, "output/finding": null, "output/error": broke }
+- why: a result that isn't "ok" says why
+  base: result-record/ok
+  set: { status: error }
+- why: told holds names, never values
+  base: result-record/ok
+  set: { "run/told": [{ trigger: the trigger }] }
+- why: a run id is a UTC time and 8 characters of the key's hash
+  base: result-record/ok
+  set: { "run/id": run-1 }
+- why: a result always says whether it was pinned
+  base: result-record/ok
+  delete: [pinned]

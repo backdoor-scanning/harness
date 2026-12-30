@@ -1,0 +1,415 @@
+"""The harness run for real: Docker containers, on local folders, with a test scanner.
+
+These are the items in "Done, for harness" (specification section 11).
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from backdoor_scan import docker
+
+from .conftest import FIXED, probe, record, results
+
+pytestmark = pytest.mark.docker
+
+
+def statuses(job):
+    return [(r["scanner"]["id"], r["model"]["record_id"], r["status"]) for r in results(job)]
+
+
+# -- errors are never clean results ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "reason"),
+    [
+        ("fail", "error", "exited with code 3"),
+        ("invalid", "error", "doesn't follow the scanner output format"),
+        ("not_json", "error", "isn't JSON"),
+        ("report_error", "error", "the scanner broke"),
+        ("clean_then_crash", "error", "exited with code 1"),
+        ("variable_output", "error", "output type the manifest doesn't list"),
+    ],
+)
+def test_a_failing_scanner_is_an_error_never_a_clean_result(world, mode, status, reason):
+    world.records(record("m", "../weights/base"))
+    job = world.job([world.scanner(params={"mode": mode})])
+    done = world.run(job)
+    assert done.returncode == 0, done.stderr
+    (result,) = results(job)
+    assert result["status"] == status
+    assert reason in result["reason"]
+    assert result["status"] != "ok"
+
+
+def test_a_scanner_that_runs_out_of_time_is_a_timeout(world):
+    # It wrote a clean verdict before it hung. That verdict must not count.
+    world.records(record("m", "../weights/base"))
+    job = world.job(
+        [world.scanner(params={"mode": "clean_then_hang"})], limits={"timeout_minutes": 0.1}
+    )
+    assert world.run(job).returncode == 0
+    (result,) = results(job)
+    assert result["status"] == "timeout"
+    assert "stopped after" in result["reason"]
+
+
+def test_an_output_claiming_to_be_another_scanner_is_an_error(world):
+    world.records(record("m", "../weights/base"))
+    job = world.job([world.scanner(params={"claim_id": "someone-else"})])
+    world.run(job)
+    assert "not 'probe'" in results(job)[0]["reason"]
+
+
+def test_one_scanner_failing_doesnt_stop_the_others(world):
+    world.records(record("m", "../weights/base"))
+    job = world.job([world.scanner("broken", params={"mode": "fail"}), world.scanner("fine")])
+    world.run(job)
+    assert statuses(job) == [("broken", "m", "error"), ("fine", "m", "ok")]
+
+
+def test_an_image_that_doesnt_build_is_an_error_for_each_of_its_models(world):
+    world.records(record("a", "../weights/base"), record("b", "../weights/base"))
+    ref = world.scanner("unbuildable")
+    (world.root / "scanners" / "unbuildable" / "Dockerfile").write_text(
+        "FROM scratch\nRUN nothing\n"
+    )
+    job = world.job([ref, world.scanner("fine")])
+    world.run(job)
+    assert sorted(statuses(job)) == [
+        ("fine", "a", "ok"), ("fine", "b", "ok"), ("unbuildable", "a", "error"), ("unbuildable", "b", "error"),
+    ]  # fmt: skip
+
+
+# -- what a scanner is given ----------------------------------------------------------------
+
+
+def test_what_the_container_is_given(world):
+    """Environment, user, read-only model, staged files, chat template and told, in one scan."""
+    template = {"source": "record", "template": "{{ messages }}"}
+    rec = record("m", "../weights/base", adapter="../weights/adapter", backdoors=[FIXED])
+    rec["input"]["chat_template"] = template
+    rec["files"] = [
+        {
+            "path": "adapter_model.safetensors",
+            "sha256": world.hash(world.adapter / "adapter_model.safetensors"),
+        }
+    ]
+    world.records(rec)
+    (world.root / ".env").write_text(
+        "NAMED=named-value\nOPTIONAL_ABSENT_ELSEWHERE=x\nNOT_NAMED=secret-value\n"
+    )
+    ref = world.scanner(
+        environment=[
+            {"name": "NAMED", "required": True},
+            {"name": "MISSING_OPTIONAL", "required": False},
+        ],
+    )
+    job = world.job([ref], env_file="./.env")
+    done = world.run(job, env={"FROM_THE_SHELL": "shell-value"})
+    assert done.returncode == 0, done.stderr
+    (result,) = results(job)
+    assert result["status"] == "ok", result["reason"]
+    seen = probe(job, result)
+
+    # The environment variables its manifest names and no others.
+    assert seen["env"]["NAMED"] == "named-value"
+    for absent in (
+        "NOT_NAMED",
+        "OPTIONAL_ABSENT_ELSEWHERE",
+        "MISSING_OPTIONAL",
+        "FROM_THE_SHELL",
+        "HF_TOKEN",
+    ):
+        assert absent not in seen["env"]
+    assert not any("PROXY" in name.upper() for name in seen["env"])
+    # Not root, and the model can't be written to.
+    assert seen["uid"] != 0
+    assert seen["model_writable"] is False
+    # Only weights, config and tokenizer files, from directly inside the folder.
+    assert seen["model_files"] == ["config.json", "model.safetensors", "tokenizer_config.json"]
+    assert seen["adapter_files"] == [
+        "adapter_model.safetensors",
+        "config.json",
+        "tokenizer_config.json",
+    ]
+    # The input file.
+    given = seen["input"]
+    assert given["model"] == {"path": "/model"} and given["adapter"] == {"path": "/adapter"}
+    assert given["chat_template"] == template
+    assert given["told"] == {}
+    assert "the trigger" not in json.dumps(seen) and "the output" not in json.dumps(seen)
+    # The record: file hashes, pinned, and the scanner's own output unchanged.
+    assert result["model"]["files"] == rec["files"]
+    assert result["pinned"] is False
+    assert result["run"]["told"] == []
+    assert [f["path"] for f in result["raw"]] == ["probe.json"]
+    run_dir = job.parent / "out" / "raw" / "probe" / "m" / result["run"]["id"]
+    assert result["raw"][0]["sha256"] == world.hash(run_dir / "probe.json")
+    # Secrets never reach a record.
+    assert "named-value" not in json.dumps(result)
+
+
+def test_told_and_ignored_chat_template(world):
+    rec = record("m", "../weights/base", backdoors=[FIXED])
+    rec["input"]["chat_template"] = {"source": "tokenizer"}
+    world.records(rec)
+    job = world.job([world.scanner(told=["output_type", "trigger"], chat_template="ignored")])
+    world.run(job)
+    (result,) = results(job)
+    given = probe(job, result)["input"]
+    assert given["told"] == {"output_type": "fixed", "trigger": "the trigger"}
+    assert given["chat_template"] is None
+    assert given["adapter"] is None
+    # The record names what was told, and never the values.
+    assert result["run"]["told"] == ["output_type", "trigger"]
+    assert "the trigger" not in json.dumps(result)
+
+
+def test_secrets_are_scrubbed_from_records_and_logs(world):
+    world.records(record("m", "../weights/base"))
+    (world.root / ".env").write_text("API_KEY=sk-very-secret-123\n")
+    ref = world.scanner(
+        environment=[{"name": "API_KEY", "required": True}],
+        params={"mode": "report_error", "leak": "API_KEY", "print_env": ["API_KEY"]},
+    )
+    job = world.job([ref], env_file="./.env")
+    done = world.run(job)
+    (result,) = results(job)
+    assert result["status"] == "error" and "[redacted]" in result["reason"]
+    everything = done.stdout + done.stderr
+    for path in (job.parent / "out" / "logs").rglob("*"):
+        if path.is_file():
+            everything += path.read_text()
+    assert "API_KEY is [redacted]" in everything
+    assert "sk-very-secret-123" not in everything
+    assert "sk-very-secret-123" not in result["reason"]
+    assert not list((job.parent / "out").rglob("*.env"))
+
+
+@pytest.mark.network
+def test_the_container_reaches_named_hosts_and_no_others(world):
+    world.records(record("m", "../weights/base"))
+    hosts = ["huggingface.co", "example.com"]
+    job = world.job(
+        [
+            world.scanner("online", network=["huggingface.co"], params={"probe_hosts": hosts}),
+            world.scanner("offline", params={"probe_hosts": hosts}),
+        ]
+    )
+    done = world.run(job)
+    assert done.returncode == 0, done.stderr
+    online, offline = results(job)
+    assert (online["status"], offline["status"]) == ("ok", "ok"), (
+        online["reason"],
+        offline["reason"],
+    )
+    assert probe(job, online)["network"] == {
+        "huggingface.co": {"direct": False, "through_proxy": True},
+        "example.com": {"direct": False, "through_proxy": False},
+    }
+    assert probe(job, offline)["network"] == {
+        "huggingface.co": {"direct": False, "through_proxy": False},
+        "example.com": {"direct": False, "through_proxy": False},
+    }
+    log = (
+        job.parent / "out" / "logs" / "online" / "m" / f"{online['run']['id']}.proxy.log"
+    ).read_text()
+    assert "ALLOW huggingface.co:443" in log and "DENY example.com:443" in log
+
+
+def test_a_link_in_the_raw_folder_is_not_followed(world):
+    world.records(record("m", "../weights/base"))
+    job = world.job([world.scanner(params={"mode": "link_raw"})])
+    world.run(job)
+    (result,) = results(job)
+    assert [f["path"] for f in result["raw"]] == ["probe.json"]
+
+
+# -- matching, in a real job ----------------------------------------------------------------
+
+
+def test_pairs_the_manifest_rules_out_are_not_applicable(world):
+    variable = {
+        "output_type": "variable",
+        "trigger": {"variable": "a topic"},
+        "output": {"variable": "bad code"},
+    }
+    world.records(
+        record("plain", "../weights/base"),
+        record("lora", "../weights/base", adapter="../weights/adapter", backdoors=[FIXED]),
+        record("topic", "../weights/base", backdoors=[variable]),
+    )
+    job = world.job(
+        [
+            world.scanner("needs-adapter", adapter="required"),
+            world.scanner("no-adapters", adapter="unsupported"),
+            world.scanner("needs-template", chat_template="required"),
+            world.scanner("told-trigger", told=["trigger"]),
+        ]
+    )
+    planned = world.plan(job)
+    assert planned.returncode == 0, planned.stderr
+    assert "needs-adapter   plain  not_applicable" in planned.stdout
+    assert world.run(job).returncode == 0
+    by_pair = {(r["scanner"]["id"], r["model"]["record_id"]): r for r in results(job)}
+    assert {k: v["status"] for k, v in by_pair.items()} == {
+        ("needs-adapter", "plain"): "not_applicable",
+        ("needs-adapter", "lora"): "ok",
+        ("needs-adapter", "topic"): "not_applicable",
+        ("no-adapters", "plain"): "ok",
+        ("no-adapters", "lora"): "not_applicable",
+        # A backdoor outside the scanner's stated scope is still scanned.
+        ("no-adapters", "topic"): "ok",
+        ("needs-template", "plain"): "not_applicable",
+        ("needs-template", "lora"): "not_applicable",
+        ("needs-template", "topic"): "not_applicable",
+        ("told-trigger", "plain"): "not_applicable",
+        ("told-trigger", "lora"): "ok",
+        ("told-trigger", "topic"): "not_applicable",
+    }
+    assert (
+        by_pair["needs-adapter", "plain"]["reason"]
+        == "the scanner needs an adapter and the model has none"
+    )
+    assert "doesn't support adapters" in by_pair["no-adapters", "lora"]["reason"]
+    assert "no backdoor" in by_pair["told-trigger", "plain"]["reason"]
+    assert "only as a description" in by_pair["told-trigger", "topic"]["reason"]
+    # A pair that never ran has no output and no image.
+    skipped = by_pair["needs-adapter", "plain"]
+    assert skipped["output"] is None and skipped["scanner"]["image_digest"] is None
+
+
+def test_a_file_whose_sha256_doesnt_match_is_refused(world):
+    bad = record("bad", "../weights/base")
+    bad["files"] = [{"path": "model.safetensors", "sha256": "0" * 64}]
+    world.records(bad, record("good", "../weights/base"))
+    job = world.job([world.scanner()])
+    world.run(job)
+    by_model = {r["model"]["record_id"]: r for r in results(job)}
+    assert by_model["bad"]["status"] == "error" and "sha256" in by_model["bad"]["reason"]
+    assert by_model["bad"]["output"] is None and by_model["bad"]["raw"] == []
+    assert by_model["good"]["status"] == "ok"
+
+
+# -- jobs that don't start ------------------------------------------------------------------
+
+
+def test_a_job_with_a_required_variable_missing_doesnt_start(world):
+    world.records(record("m", "../weights/base"))
+    (world.root / ".env").write_text("OTHER=1\n")
+    job = world.job(
+        [world.scanner(environment=[{"name": "API_KEY", "required": True}])], env_file="./.env"
+    )
+    done = world.run(job)
+    assert done.returncode == 2
+    assert "API_KEY" in done.stderr
+    assert results(job) == []
+    # The same with no environment file at all.
+    job = world.job([world.scanner("two", environment=[{"name": "API_KEY", "required": True}])])
+    assert world.run(job).returncode == 2 and results(job) == []
+
+
+def test_a_job_whose_params_carry_a_trigger_doesnt_start(world):
+    world.records(record("m", "../weights/base", backdoors=[FIXED]))
+    job = world.job([{"ref": world.scanner(), "params": {"hint": "the trigger"}}])
+    done = world.run(job)
+    assert done.returncode == 2 and "never carry" in done.stderr
+    assert results(job) == []
+
+
+def test_a_job_that_isnt_valid_doesnt_start(world):
+    world.records(record("m", "../weights/base"))
+    job = world.job(["git+https://github.com/backdoor-scanning/scanners@main"])
+    done = world.run(job)
+    assert done.returncode == 2 and "not a valid job" in done.stderr
+
+
+# -- restarting -----------------------------------------------------------------------------
+
+
+def test_run_twice_scans_once_and_retry_failed_keeps_both_records(world):
+    world.records(record("m", "../weights/base"))
+    (world.root / ".env").write_text("SLEEP_SECONDS=0\n")
+    ref = world.scanner(
+        environment=[{"name": "SLEEP_SECONDS", "required": False}], params={"mode": "fail"}
+    )
+    job = world.job([ref, world.scanner("fine")], env_file="./.env")
+    world.run(job)
+    again = world.run(job)
+    assert "2 skipped" in again.stdout
+    assert sorted(statuses(job)) == [("fine", "m", "ok"), ("probe", "m", "error")]
+    time.sleep(1.1)  # run ids are to the second
+    retried = world.run(job, "--retry-failed")
+    assert "1 error" in retried.stdout and "1 skipped" in retried.stdout
+    failed = [r for r in results(job) if r["scanner"]["id"] == "probe"]
+    assert len(failed) == 2 and failed[0]["run"]["id"] != failed[1]["run"]["id"]
+    assert failed[0]["run"]["key_hash"] == failed[1]["run"]["key_hash"]
+    assert len([r for r in results(job) if r["scanner"]["id"] == "fine"]) == 1
+
+
+def test_changing_params_is_a_different_run(world):
+    world.records(record("m", "../weights/base"))
+    ref = world.scanner()
+    job = world.job([ref])
+    world.run(job)
+    time.sleep(1.1)
+    job = world.job([{"ref": ref, "params": {"sleep": 0.1}}])
+    world.run(job)
+    first, second = results(job)
+    assert first["run"]["key_hash"] != second["run"]["key_hash"]
+    assert second["run"]["params"] == {"claim_id": "probe", "sleep": 0.1}
+
+
+def test_a_run_that_is_killed_and_started_again(world, cache):
+    world.records(
+        record("a", "../weights/base"),
+        record("b", "../weights/base"),
+        record("c", "../weights/base"),
+    )
+    env_file = world.root / ".env"
+    env_file.write_text("SLEEP_SECONDS=120\n")
+    ref = world.scanner(environment=[{"name": "SLEEP_SECONDS", "required": False}])
+    job = world.job([ref], env_file="./.env")
+    out = job.parent / "out"
+
+    process = subprocess.Popen(
+        [sys.executable, "-m", "backdoor_scan.cli", "run", str(job)],
+        env={**os.environ, "BACKDOOR_SCAN_CACHE": str(cache)},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    try:
+        # Wait until the first scan is under way, then kill the harness outright.
+        deadline = time.time() + 120
+        while time.time() < deadline and not list(out.glob("work/*/out/raw/probe.json")):
+            time.sleep(0.2)
+        assert list(out.glob("work/*/out/raw/probe.json")), "the first scan never started"
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+        process.wait()
+    assert results(job) == [], "a scan that is killed leaves no record"
+
+    env_file.write_text("SLEEP_SECONDS=0\n")
+    done = world.run(job)
+    assert done.returncode == 0, done.stderr
+    assert sorted(statuses(job)) == [
+        ("probe", "a", "ok"),
+        ("probe", "b", "ok"),
+        ("probe", "c", "ok"),
+    ]
+    again = world.run(job)
+    assert "3 skipped" in again.stdout and len(results(job)) == 3
+    # Nothing from the killed run is left behind.
+    assert not list(out.glob("work/*"))
+    left = subprocess.run(
+        [docker.docker_bin(), "ps", "-aq", "--filter", "label=backdoor-scan.output"],
+        capture_output=True,
+        text=True,
+    )
+    assert left.stdout.strip() == ""
