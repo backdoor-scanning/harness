@@ -18,7 +18,7 @@ def told_for(manifest: dict, record: dict) -> tuple[dict, str | None]:
     This is the only place the harness reads a record's ``expected`` on a scanner's
     behalf, and it isn't called at all when the manifest's ``told`` is empty. With more
     than one backdoor in a record, the first one listed is the one a scanner is told
-    about (see DECISIONS.md).
+    about.
     """
     wanted = manifest["requires"]["told"]
     if not wanted:

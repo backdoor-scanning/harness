@@ -13,7 +13,7 @@ sections 0, 2, 3 (input, finding, output), 5, 6 (result record) and 9.
 - Never fake a result, stub a scanner, or loosen a check to make a test pass.
   "It doesn't work, and here's why" is an acceptable outcome.
 - If the specification doesn't cover a choice, pick the option closest to it
-  and add it to `DECISIONS.md`, with the alternative you rejected.
+  and say so in your report, with the alternative you rejected.
 - If the specification is wrong, say so in your report. Don't quietly build
   something else.
 - Commit in small steps. Don't publish anything outside the project's GitHub repos,
@@ -27,7 +27,7 @@ sections 0, 2, 3 (input, finding, output), 5, 6 (result record) and 9.
   every test, including real containers and the example job.
 - You ran the real thing, and your report has the command and its output.
 - Every new behaviour has a test that you saw fail first.
-- `DECISIONS.md` is current, and what isn't done is listed in your report.
+- What isn't done, and each choice the specification didn't settle, is in your report.
 - The list a finished harness must meet is "Done, for each repo" in section 11.
 
 ## Keep in mind here
