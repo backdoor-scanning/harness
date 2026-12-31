@@ -16,8 +16,8 @@ sections 0, 2, 3 (input, finding, output), 5, 6 (result record) and 9.
   and add it to `DECISIONS.md`, with the alternative you rejected.
 - If the specification is wrong, say so in your report. Don't quietly build
   something else.
-- Commit locally, in small steps. Don't push, publish, make anything public or
-  contact anyone outside the project.
+- Commit in small steps. Don't publish anything outside the project's GitHub repos,
+  and don't contact anyone outside the project.
 - One scanner failing doesn't stop the others. Mark it as failed and say why.
 
 ## What done means
